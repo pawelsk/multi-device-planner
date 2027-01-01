@@ -1,4 +1,5 @@
 :root {
+  color-scheme: dark;
   --bg-main: #16191e;
   --bg-surface: #1b2028;
   --bg-elevated: #222832;
@@ -781,6 +782,11 @@ html, body {
 
 .field input:focus, .field select:focus, .field textarea:focus {
   border-color: var(--epam-accent);
+}
+
+.field select option {
+  background: var(--bg-surface);
+  color: var(--text-primary);
 }
 
 .field-row {

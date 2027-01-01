@@ -165,6 +165,18 @@ class TestRecurringTransfers(unittest.TestCase):
         self.assertEqual(nxt["text"], "Podlać kwiaty")
         self.assertEqual(nxt["deadline"], "2027-01-15")
 
+    def test_przelew_ula_reaches_february_and_march(self):
+        state = empty_state()
+        ensure_recurring_series(state)
+        ula_deadlines = []
+        for _ in range(4):
+            active = [t for t in state["tasks"] if t["recurrence"]["series_key"] == "przelew-ula" and not t["done_at"]]
+            self.assertEqual(len(active), 1)
+            ula_deadlines.append(active[0]["deadline"])
+            active[0]["done_at"] = "2027-01-01T19:00:00Z"
+            ensure_recurring_series(state)
+        self.assertEqual(ula_deadlines, ["2026-12-31", "2027-01-31", "2027-02-28", "2027-03-31"])
+
 
 if __name__ == "__main__":
     unittest.main()

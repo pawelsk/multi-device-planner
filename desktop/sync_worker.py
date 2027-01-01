@@ -54,6 +54,8 @@ class GistSyncWorker(QThread):
 
     def request_create_issue(self, note_id: str, title: str, body: str) -> None:
         with self._lock:
+            if any(existing_id == note_id for existing_id, _, _ in self._pending_issues):
+                return
             self._pending_issues.append((note_id, title, body))
             self._lock.notify()
 

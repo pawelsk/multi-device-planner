@@ -138,4 +138,16 @@ test("v3.3.0: wish_items LWW merge, custom recurrence intervals, and 18:05 -> 21
   assert.deepEqual(Core.normalizeSettings({ remind_hours: ["09:05", "18:05"], settings_updated_at: null }).remind_hours, ["09:05", "21:05"]);
   assert.deepEqual(Core.normalizeSettings({ remind_hours: ["09:05", "18:05"], settings_updated_at: "2027-01-01T15:00:00Z" }).remind_hours, ["09:05", "21:05"]);
   assert.deepEqual(Core.normalizeSettings({ remind_hours: ["09:05", "18:05"], settings_updated_at: "2027-01-01T20:00:00Z" }).remind_hours, ["09:05", "18:05"]);
+
+  const ulaState = Core.emptyState();
+  Core.ensureRecurringSeries(ulaState);
+  const ulaDates = [];
+  for (let i = 0; i < 4; i++) {
+    const active = ulaState.tasks.filter((t) => t.recurrence && t.recurrence.series_key === "przelew-ula" && !t.done_at);
+    assert.equal(active.length, 1);
+    ulaDates.push(active[0].deadline);
+    active[0].done_at = "2027-01-01T19:00:00Z";
+    Core.ensureRecurringSeries(ulaState);
+  }
+  assert.deepEqual(ulaDates, ["2026-12-31", "2027-01-31", "2027-02-28", "2027-03-31"]);
 });

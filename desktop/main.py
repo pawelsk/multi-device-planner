@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from PySide6.QtCore import QEvent, QPoint, QRect, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QAction, QColor, QIcon, QPainter, QPen, QPixmap
+from PySide6.QtGui import QAction, QColor, QIcon, QPainter, QPalette, QPen, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -33,6 +33,7 @@ from PySide6.QtWidgets import (
     QSizePolicy,
     QSpinBox,
     QStackedWidget,
+    QStyledItemDelegate,
     QSystemTrayIcon,
     QTextEdit,
     QVBoxLayout,
@@ -120,10 +121,10 @@ def _acquire_single_instance_mutex() -> bool:
     return kernel32.GetLastError() != ERROR_ALREADY_EXISTS
 
 
-def _enforce_win_topmost(hwnd: int) -> None:
+def _set_win_topmost(hwnd: int, topmost: bool) -> None:
     if os.name != "nt" or not hwnd:
         return
-    HWND_TOPMOST = ctypes.c_void_p(-1)
+    HWND_TOPMOST = ctypes.c_void_p(-1 if topmost else -2)
     SWP_NOMOVE = 0x0002
     SWP_NOSIZE = 0x0001
     SWP_NOACTIVATE = 0x0010
@@ -147,6 +148,45 @@ def _enforce_win_topmost(hwnd: int) -> None:
         0,
         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
     )
+
+
+def _enforce_win_topmost(hwnd: int) -> None:
+    _set_win_topmost(hwnd, True)
+
+
+def _compute_beside_pos(
+    main_rect: QRect,
+    dlg_size: QSize,
+    avail: QRect,
+    gap: int = 12,
+) -> QPoint:
+    """Place a dialog beside the main window (prefer left, then right, then below/above) without overlap."""
+    dw = max(1, dlg_size.width())
+    dh = max(1, dlg_size.height())
+    # Left of main window (ideal when widget docks to right edge)
+    left_x = main_rect.left() - gap - dw
+    if left_x >= avail.left():
+        y = max(avail.top(), min(main_rect.top(), avail.bottom() - dh + 1))
+        return QPoint(left_x, y)
+    # Right of main window
+    right_x = main_rect.right() + 1 + gap
+    if right_x + dw - 1 <= avail.right():
+        y = max(avail.top(), min(main_rect.top(), avail.bottom() - dh + 1))
+        return QPoint(right_x, y)
+    # Below main window
+    below_y = main_rect.bottom() + 1 + gap
+    if below_y + dh - 1 <= avail.bottom():
+        x = max(avail.left(), min(main_rect.left(), avail.right() - dw + 1))
+        return QPoint(x, below_y)
+    # Above main window
+    above_y = main_rect.top() - gap - dh
+    if above_y >= avail.top():
+        x = max(avail.left(), min(main_rect.left(), avail.right() - dw + 1))
+        return QPoint(x, above_y)
+    # Fallback: clamped inside available area
+    x = max(avail.left(), min(main_rect.left(), avail.right() - dw + 1))
+    y = max(avail.top(), min(main_rect.top(), avail.bottom() - dh + 1))
+    return QPoint(x, y)
 
 
 def _startup_link_path() -> Path | None:
@@ -371,17 +411,87 @@ class DoubleClickLabel(QLabel):
         super().mouseDoubleClickEvent(event)
 
 
+def _make_checkbox_x_icon(color_hex: str = "#7cc593") -> QIcon:
+    """Render crisp centered X icon for completed square checkboxes (Issue #10)."""
+    pixmap = QPixmap(24, 24)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    pen = QPen(QColor(color_hex), 3.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
+    painter.setPen(pen)
+    painter.drawLine(6, 6, 18, 18)
+    painter.drawLine(18, 6, 6, 18)
+    painter.end()
+    return QIcon(pixmap)
+
+
+def _style_combobox(cb: QComboBox) -> None:
+    """Force dark popup palette + styled item delegate so Windows never draws black-on-dark items (Issue #9)."""
+    cb.setItemDelegate(QStyledItemDelegate(cb))
+    pal = cb.palette()
+    bg = QColor(BG_PANEL)
+    fg = QColor(TEXT_PRIMARY)
+    hi_bg = QColor("#2f81f7")
+    hi_fg = QColor("#ffffff")
+    for role, col in (
+        (QPalette.ColorRole.Window, bg),
+        (QPalette.ColorRole.Base, bg),
+        (QPalette.ColorRole.Button, bg),
+        (QPalette.ColorRole.Text, fg),
+        (QPalette.ColorRole.WindowText, fg),
+        (QPalette.ColorRole.ButtonText, fg),
+        (QPalette.ColorRole.Highlight, hi_bg),
+        (QPalette.ColorRole.HighlightedText, hi_fg),
+    ):
+        pal.setColor(role, col)
+    cb.setPalette(pal)
+    view = cb.view()
+    if view is not None:
+        view.setPalette(pal)
+
+
 def _dialog_stylesheet() -> str:
     return f"""
-        QDialog {{ background: {BG_MAIN}; color: {TEXT_PRIMARY}; }}
+        QDialog, QMessageBox {{ background: {BG_MAIN}; color: {TEXT_PRIMARY}; }}
         QLabel {{ color: {TEXT_PRIMARY}; font-size: 12px; }}
         QLineEdit, QComboBox, QTextEdit, QSpinBox {{
-            background: {BG_PANEL};
+            background-color: {BG_PANEL};
             color: {TEXT_PRIMARY};
             border: 1px solid {BORDER_SUBTLE};
             border-radius: 6px;
             padding: 5px 8px;
             font-size: 12px;
+        }}
+        QLineEdit:focus, QComboBox:focus, QTextEdit:focus, QSpinBox:focus {{
+            border-color: {EPAM_ACCENT};
+        }}
+        QComboBox::drop-down {{
+            subcontrol-origin: padding;
+            subcontrol-position: top right;
+            width: 22px;
+            border-left: 1px solid {BORDER_SUBTLE};
+            background: {BG_PANEL};
+            border-top-right-radius: 6px;
+            border-bottom-right-radius: 6px;
+        }}
+        QComboBox QAbstractItemView {{
+            background-color: {BG_PANEL};
+            color: {TEXT_PRIMARY};
+            border: 1px solid #3b4450;
+            selection-background-color: #2f81f7;
+            selection-color: #ffffff;
+            outline: none;
+        }}
+        QComboBox QAbstractItemView::item {{
+            background-color: {BG_PANEL};
+            color: {TEXT_PRIMARY};
+            padding: 6px 10px;
+            min-height: 22px;
+        }}
+        QComboBox QAbstractItemView::item:hover,
+        QComboBox QAbstractItemView::item:selected {{
+            background-color: #2f81f7;
+            color: #ffffff;
         }}
         QCheckBox {{ color: {TEXT_PRIMARY}; font-size: 12px; spacing: 6px; }}
         QPushButton {{
@@ -456,6 +566,7 @@ class TaskEditDialog(QDialog):
         self.list_combo = QComboBox()
         self.list_combo.addItems(["EPAM", "PRIV"])
         self.list_combo.setCurrentText(task.get("list", "PRIV"))
+        _style_combobox(self.list_combo)
         form.addRow("Lista:", self.list_combo)
 
         dl_row = QHBoxLayout()
@@ -486,6 +597,7 @@ class TaskEditDialog(QDialog):
         self.rec_combo.addItem("Co N tygodni", "every_n_weeks")
         self.rec_combo.addItem("Co N dni", "every_n_days")
         self.rec_combo.currentIndexChanged.connect(self._update_rec_controls)
+        _style_combobox(self.rec_combo)
         form.addRow("Powtarzanie:", self.rec_combo)
 
         self.rec_param_lbl = QLabel("Dzień (1–31):")
@@ -624,6 +736,7 @@ class SettingsDialog(QDialog):
             if model and model != s.name():
                 self.screen_combo.addItem(model)
         self.screen_combo.setCurrentText(cfg.screen_name)
+        _style_combobox(self.screen_combo)
         form.addRow("Monitor (KVM):", self.screen_combo)
 
         remind_str = ", ".join(state_settings.get("remind_hours") or DEFAULT_REMIND_HOURS)
@@ -678,6 +791,9 @@ class TaskOrganizerWindow(QWidget):
         self._hidden_to_tray = False
         self._available_update: dict[str, Any] | None = None
         self._quitting = False
+        self._modal_depth = 0
+        self._rendered_view: str | None = None
+        self._pending_issue_note_ids: set[str] = set()
 
         self._setup_window()
         self._build_ui()
@@ -983,9 +1099,48 @@ class TaskOrganizerWindow(QWidget):
             pass
 
     def ensure_topmost(self) -> None:
-        if self._hidden_to_tray or self._quitting or not self.isVisible():
+        if self._hidden_to_tray or self._quitting or self._modal_depth > 0 or not self.isVisible():
             return
         _enforce_win_topmost(int(self.winId()))
+
+    def _position_dialog_beside_window(self, dlg: QDialog | QMessageBox) -> None:
+        scr = QApplication.screenAt(self.frameGeometry().center()) or self._screen_by_name(self.config.screen_name)
+        if scr is None:
+            return
+        avail: QRect = scr.availableGeometry()
+        dlg.adjustSize()
+        size = dlg.frameGeometry().size()
+        if size.width() <= 1 or size.height() <= 1:
+            size = dlg.sizeHint().expandedTo(dlg.minimumSize())
+        else:
+            hint = dlg.sizeHint().expandedTo(dlg.minimumSize())
+            size = QSize(max(size.width(), hint.width()), max(size.height(), hint.height()))
+        pos = _compute_beside_pos(self.frameGeometry(), size, avail)
+        dlg.move(pos)
+
+    def _exec_modal_dialog(self, dlg: QDialog | QMessageBox) -> int:
+        """Open a modal dialog cleanly in front of and beside the always-on-top widget (Issues #11/#12)."""
+        self._modal_depth += 1
+        _set_win_topmost(int(self.winId()), False)
+        dlg.setWindowModality(Qt.WindowModality.ApplicationModal)
+        dlg.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
+        self._position_dialog_beside_window(dlg)
+
+        def _raise_beside() -> None:
+            if self._modal_depth <= 0:
+                return
+            self._position_dialog_beside_window(dlg)
+            dlg.raise_()
+            dlg.activateWindow()
+            _set_win_topmost(int(dlg.winId()), True)
+
+        QTimer.singleShot(0, _raise_beside)
+        try:
+            return int(dlg.exec())
+        finally:
+            self._modal_depth = max(0, self._modal_depth - 1)
+            if self._modal_depth == 0:
+                self.ensure_topmost()
 
     def _check_midnight_rollover(self) -> None:
         now_day = today_in_tz(self._tz())
@@ -1052,6 +1207,7 @@ class TaskOrganizerWindow(QWidget):
         self._show_feedback(msg[:120], error=True)
 
     def _on_issue_created(self, note_id: str, issue_num: int, issue_url: str) -> None:
+        self._pending_issue_note_ids.discard(note_id)
         for note in self.state["dev_notes"]:
             if note["id"] == note_id:
                 note["issue_number"] = issue_num
@@ -1061,8 +1217,11 @@ class TaskOrganizerWindow(QWidget):
         self._show_feedback(f"Utworzono Issue #{issue_num}")
         self._commit_mutation()
 
-    def _on_issue_error(self, _note_id: str, msg: str) -> None:
+    def _on_issue_error(self, note_id: str, msg: str) -> None:
+        self._pending_issue_note_ids.discard(note_id)
         self._show_feedback(f"Issue błąd: {msg[:100]}", error=True)
+        if self._current_view == "dev":
+            self.render_current_view()
 
     def _on_update_available(self, info: dict[str, Any]) -> None:
         self._available_update = info
@@ -1080,11 +1239,17 @@ class TaskOrganizerWindow(QWidget):
             if info.get("html_url"):
                 webbrowser.open(info["html_url"])
             return
-        reply = QMessageBox.question(
-            self,
-            "Aktualizacja Task Organizer",
-            f"Pobrać i uruchomić wersję {info['tag']}?\nAplikacja zamknie się na kilka sekund i uruchomi ponownie.",
+        msg = QMessageBox(None)
+        msg.setIcon(QMessageBox.Icon.Question)
+        msg.setWindowTitle("Aktualizacja Task Organizer")
+        msg.setText(
+            f"Pobrać i uruchomić wersję {info['tag']}?\n"
+            "Aplikacja zamknie się na kilka sekund i uruchomi ponownie."
         )
+        msg.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+        msg.setDefaultButton(QMessageBox.StandardButton.Yes)
+        msg.setStyleSheet(_dialog_stylesheet())
+        reply = self._exec_modal_dialog(msg)
         if reply != QMessageBox.StandardButton.Yes:
             return
         try:
@@ -1155,33 +1320,52 @@ class TaskOrganizerWindow(QWidget):
         self.stack.setCurrentIndex(1)
         self.render_current_view()
 
+    def _restore_scroll_later(self, scroll_area: QScrollArea, value: int) -> None:
+        def _apply() -> None:
+            bar = scroll_area.verticalScrollBar()
+            bar.setValue(max(0, min(value, bar.maximum())))
+
+        QTimer.singleShot(0, _apply)
+
     def render_current_view(self) -> None:
         self.state.setdefault("wish_items", [])
         parts = partition_tasks(self.state["tasks"], tz_name=self._tz())
         self._visible_tasks = parts["EPAM"] + parts["PRIV"]
         self._history_tasks = parts["HISTORY"]
+        same_view = self._rendered_view == self._current_view
+
+        epam_scroll_val = self.epam_scroll.verticalScrollBar().value() if same_view else 0
+        priv_scroll_val = self.priv_scroll.verticalScrollBar().value() if same_view else 0
+        aux_scroll_val = self.aux_scroll.verticalScrollBar().value() if same_view else 0
 
         if self._current_view == "list":
             self.stack.setCurrentIndex(0)
             self.cmd_input.setPlaceholderText("+e/@jutro/! | +p | +d | +w | ok 1 | przyp 1 | pomoc")
             self._render_task_section(self.epam_layout, parts["EPAM"], "EPAM", 1)
             self._render_task_section(self.priv_layout, parts["PRIV"], "PRIV", len(parts["EPAM"]) + 1)
+            self._restore_scroll_later(self.epam_scroll, epam_scroll_val)
+            self._restore_scroll_later(self.priv_scroll, priv_scroll_val)
         elif self._current_view == "dev":
             self.stack.setCurrentIndex(1)
             self.cmd_input.setPlaceholderText("Notatka DEV (lub + / +d / lista / pomoc)")
             self._render_dev_view()
+            self._restore_scroll_later(self.aux_scroll, aux_scroll_val)
         elif self._current_view == "wish":
             self.stack.setCurrentIndex(1)
             self.cmd_input.setPlaceholderText("Marzenie WISH (lub + / +w / lista / pomoc)")
             self._render_wish_view()
+            self._restore_scroll_later(self.aux_scroll, aux_scroll_val)
         elif self._current_view == "history":
             self.stack.setCurrentIndex(1)
             self.cmd_input.setPlaceholderText("szukaj <tekst> | przywroc <nr> | lista")
             self._render_history_view()
+            self._restore_scroll_later(self.aux_scroll, aux_scroll_val)
         else:
             self.stack.setCurrentIndex(1)
             self.cmd_input.setPlaceholderText("lista | dev | wish | log | ustawienia")
             self._render_help_view()
+            self._restore_scroll_later(self.aux_scroll, 0)
+        self._rendered_view = self._current_view
         self._update_footer()
 
     def _render_task_section(
@@ -1231,34 +1415,41 @@ class TaskOrganizerWindow(QWidget):
         hl.setContentsMargins(5, 4, 4, 4)
         hl.setSpacing(5)
 
-        # Square checkbox for quick completion on desktop (Issue #8)
-        chk_btn = QPushButton("✓" if is_done else "")
-        chk_btn.setFixedSize(15, 15)
+        if not hasattr(self, "_checkbox_x_icon"):
+            self._checkbox_x_icon = _make_checkbox_x_icon("#7cc593")
+
+        # Square checkbox with centered X when done (Issue #10)
+        chk_btn = QPushButton()
+        chk_btn.setFixedSize(16, 16)
+        chk_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         chk_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         chk_btn.setToolTip("Cofnij ukończenie" if is_done else "Oznacz jako zrobione")
         if is_done:
+            chk_btn.setIcon(self._checkbox_x_icon)
+            chk_btn.setIconSize(QSize(10, 10))
             chk_btn.setStyleSheet(
                 f"QPushButton {{ background: rgba(70, 109, 83, 0.30); border: 1.5px solid {DONE_COLOR}; "
-                "border-radius: 3px; color: #7cc593; font-size: 10px; font-weight: 700; padding: 0px; }}"
+                "border-radius: 3px; padding: 0px; }}"
                 "QPushButton:hover { background: rgba(70, 109, 83, 0.45); }"
             )
         else:
             chk_btn.setStyleSheet(
                 "QPushButton { background: transparent; border: 1.5px solid #4d5661; "
-                "border-radius: 3px; color: transparent; padding: 0px; }"
+                "border-radius: 3px; padding: 0px; }"
                 f"QPushButton:hover {{ border-color: {EPAM_ACCENT}; background: rgba(88, 166, 255, 0.12); }}"
             )
         chk_btn.clicked.connect(lambda _=False, tid=task["id"]: self._toggle_task_done_by_id(tid))
-        hl.addWidget(chk_btn, 0, Qt.AlignmentFlag.AlignTop)
+        hl.addWidget(chk_btn, 0, Qt.AlignmentFlag.AlignVCenter)
 
         idx_lbl = QLabel(f"{num}")
         idx_lbl.setFixedWidth(16)
-        idx_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignTop)
-        idx_lbl.setStyleSheet(f"color: {DONE_COLOR if is_done else TEXT_MUTED}; font-size: 11px; border: none; background: transparent; padding-top: 1px;")
-        hl.addWidget(idx_lbl, 0, Qt.AlignmentFlag.AlignTop)
+        idx_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        idx_lbl.setStyleSheet(f"color: {DONE_COLOR if is_done else TEXT_MUTED}; font-size: 11px; border: none; background: transparent;")
+        hl.addWidget(idx_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
 
         txt_lbl = DoubleClickLabel(task["text"])
         txt_lbl.setWordWrap(True)
+        txt_lbl.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         txt_lbl.setCursor(Qt.CursorShape.IBeamCursor)
         rec_label = format_recurrence_label(task.get("recurrence"))
         txt_lbl.setToolTip(
@@ -1276,15 +1467,15 @@ class TaskOrganizerWindow(QWidget):
             """
         )
         txt_lbl.double_clicked.connect(lambda tid=task["id"]: self._open_task_edit_dialog(tid))
-        hl.addWidget(txt_lbl, 1)
+        hl.addWidget(txt_lbl, 1, Qt.AlignmentFlag.AlignVCenter)
 
         if rec_label and not is_done:
             rec_lbl = QLabel("↻")
             rec_lbl.setFixedWidth(12)
-            rec_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter | Qt.AlignmentFlag.AlignTop)
+            rec_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
             rec_lbl.setToolTip(f"Powtarzane: {rec_label}")
-            rec_lbl.setStyleSheet(f"color: {EPAM_TEXT}; font-size: 11px; font-weight: 700; border: none; background: transparent; padding-top: 1px;")
-            hl.addWidget(rec_lbl, 0, Qt.AlignmentFlag.AlignTop)
+            rec_lbl.setStyleSheet(f"color: {EPAM_TEXT}; font-size: 11px; font-weight: 700; border: none; background: transparent;")
+            hl.addWidget(rec_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
 
         if not hasattr(self, "_bell_icon_on"):
             self._bell_icon_on = _make_bell_icon(True)
@@ -1294,6 +1485,7 @@ class TaskOrganizerWindow(QWidget):
         bell_btn.setIcon(self._bell_icon_on if bell_active else self._bell_icon_off)
         bell_btn.setIconSize(QSize(13, 13))
         bell_btn.setFixedSize(20, 20)
+        bell_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         bell_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         bell_btn.setToolTip(
             "Przypomnienie push na Androidzie: WŁ. (kliknij, aby wyłączyć)"
@@ -1307,10 +1499,10 @@ class TaskOrganizerWindow(QWidget):
             f"QPushButton:hover {{ background: {bell_hover}; }}"
         )
         bell_btn.clicked.connect(lambda _=False, tid=task["id"]: self._toggle_remind_by_id(tid))
-        hl.addWidget(bell_btn, 0, Qt.AlignmentFlag.AlignTop)
+        hl.addWidget(bell_btn, 0, Qt.AlignmentFlag.AlignVCenter)
 
         if is_done:
-            badge_text, badge_color = "✓", DONE_COLOR
+            badge_text, badge_color = "×", DONE_COLOR
         else:
             label, kind = format_deadline_badge(task.get("deadline"), today=today_in_tz(self._tz()))
             badge_text = label
@@ -1323,9 +1515,9 @@ class TaskOrganizerWindow(QWidget):
 
         badge = QLabel(badge_text)
         badge.setFixedWidth(BADGE_WIDTH)
-        badge.setAlignment(Qt.AlignmentFlag.AlignCenter | Qt.AlignmentFlag.AlignTop)
-        badge.setStyleSheet(f"color: {badge_color}; font-size: 10px; font-weight: 700; border: none; background: transparent; padding-top: 2px;")
-        hl.addWidget(badge, 0, Qt.AlignmentFlag.AlignTop)
+        badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        badge.setStyleSheet(f"color: {badge_color}; font-size: 10px; font-weight: 700; border: none; background: transparent;")
+        hl.addWidget(badge, 0, Qt.AlignmentFlag.AlignVCenter)
         return row
 
     def _render_dev_view(self) -> None:
@@ -1370,11 +1562,16 @@ class TaskOrganizerWindow(QWidget):
 
             if note.get("issue_number"):
                 issue_lbl = QPushButton(f"Issue #{note['issue_number']}")
+                issue_lbl.setFocusPolicy(Qt.FocusPolicy.NoFocus)
                 issue_lbl.setCursor(Qt.CursorShape.PointingHandCursor)
                 issue_lbl.setStyleSheet(f"background: transparent; border: none; color: {EPAM_TEXT}; font-size: 10px;")
                 url = note.get("issue_url") or ""
                 issue_lbl.clicked.connect(lambda _=False, u=url: webbrowser.open(u) if u else None)
                 actions.addWidget(issue_lbl)
+            elif note["id"] in self._pending_issue_note_ids:
+                pending_btn = self._small_btn("Wysyłam...", lambda: None)
+                pending_btn.setEnabled(False)
+                actions.addWidget(pending_btn)
             else:
                 push_btn = self._small_btn("→ Issue", lambda _=False, n=note: self._push_note_to_issue(n))
                 actions.addWidget(push_btn)
@@ -1411,15 +1608,15 @@ class TaskOrganizerWindow(QWidget):
             lbl.setToolTip("Kliknij dwukrotnie, aby edytować")
             lbl.setStyleSheet(f"color: {TEXT_PRIMARY}; font-size: 12px; border: none; background: transparent;")
             lbl.double_clicked.connect(lambda wid=item["id"]: self._edit_wish_item(wid))
-            hl.addWidget(lbl, 1)
+            hl.addWidget(lbl, 1, Qt.AlignmentFlag.AlignVCenter)
 
             edit_btn = self._small_btn("✎", lambda _=False, wid=item["id"]: self._edit_wish_item(wid))
             edit_btn.setToolTip("Edytuj")
-            hl.addWidget(edit_btn, 0, Qt.AlignmentFlag.AlignTop)
+            hl.addWidget(edit_btn, 0, Qt.AlignmentFlag.AlignVCenter)
 
             del_btn = self._small_btn("✕", lambda _=False, wid=item["id"]: self._delete_wish_item(wid))
             del_btn.setToolTip("Usuń")
-            hl.addWidget(del_btn, 0, Qt.AlignmentFlag.AlignTop)
+            hl.addWidget(del_btn, 0, Qt.AlignmentFlag.AlignVCenter)
 
             self.aux_layout.addWidget(card)
         self.aux_layout.addStretch(1)
@@ -1454,9 +1651,9 @@ class TaskOrganizerWindow(QWidget):
             lbl.setTextFormat(Qt.TextFormat.RichText)
             lbl.setWordWrap(True)
             lbl.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 11px; border: none;")
-            hl.addWidget(lbl, 1)
+            hl.addWidget(lbl, 1, Qt.AlignmentFlag.AlignVCenter)
             restore_btn = self._small_btn("↩ przywróć", lambda _=False, tid=task["id"]: self._restore_task_by_id(tid))
-            hl.addWidget(restore_btn)
+            hl.addWidget(restore_btn, 0, Qt.AlignmentFlag.AlignVCenter)
             self.aux_layout.addWidget(row)
         self.aux_layout.addStretch(1)
 
@@ -1494,6 +1691,7 @@ class TaskOrganizerWindow(QWidget):
 
     def _small_btn(self, text: str, slot: Any) -> QPushButton:
         btn = QPushButton(text)
+        btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         btn.setCursor(Qt.CursorShape.PointingHandCursor)
         btn.setStyleSheet(
             f"""
@@ -1506,6 +1704,7 @@ class TaskOrganizerWindow(QWidget):
                 font-size: 10px;
             }}
             QPushButton:hover {{ color: {TEXT_PRIMARY}; border-color: {EPAM_ACCENT}; }}
+            QPushButton:disabled {{ color: #6f7a88; border-color: {BORDER_SUBTLE}; }}
             """
         )
         btn.clicked.connect(slot)
@@ -1681,8 +1880,8 @@ class TaskOrganizerWindow(QWidget):
         task = next((t for t in self.state["tasks"] if t["id"] == tid and not t.get("deleted_at")), None)
         if task is None:
             return
-        dlg = TaskEditDialog(task, self._tz(), self)
-        if dlg.exec() != QDialog.DialogCode.Accepted:
+        dlg = TaskEditDialog(task, self._tz(), None)
+        if self._exec_modal_dialog(dlg) != QDialog.DialogCode.Accepted:
             return
         now = utc_now_iso()
         if dlg.result_action == "delete":
@@ -1747,8 +1946,8 @@ class TaskOrganizerWindow(QWidget):
         note = next((n for n in self.state["dev_notes"] if n["id"] == nid and not n.get("deleted_at")), None)
         if note is None:
             return
-        dlg = TextItemEditDialog("Edytuj notatkę DEV", note["text"], self)
-        if dlg.exec() != QDialog.DialogCode.Accepted:
+        dlg = TextItemEditDialog("Edytuj notatkę DEV", note["text"], None)
+        if self._exec_modal_dialog(dlg) != QDialog.DialogCode.Accepted:
             return
         now = utc_now_iso()
         if dlg.delete_requested:
@@ -1778,8 +1977,8 @@ class TaskOrganizerWindow(QWidget):
         item = next((w for w in wishes if w["id"] == wid and not w.get("deleted_at")), None)
         if item is None:
             return
-        dlg = TextItemEditDialog("Edytuj marzenie (WISH)", item["text"], self)
-        if dlg.exec() != QDialog.DialogCode.Accepted:
+        dlg = TextItemEditDialog("Edytuj marzenie (WISH)", item["text"], None)
+        if self._exec_modal_dialog(dlg) != QDialog.DialogCode.Accepted:
             return
         now = utc_now_iso()
         if dlg.delete_requested:
@@ -1808,14 +2007,18 @@ class TaskOrganizerWindow(QWidget):
         if not self.config.github_token:
             self._show_feedback("Ustaw GitHub PAT w Ustawieniach", error=True)
             return
+        if note["id"] in self._pending_issue_note_ids or note.get("issue_number"):
+            return
+        self._pending_issue_note_ids.add(note["id"])
         self._show_feedback("Tworzę GitHub Issue...")
         title = capitalize_first(note["text"])[:80]
         body = f"{note['text']}\n\n---\n_Wysłane z Task Organizer Desktop v{__version__}_"
         self.worker.request_create_issue(note["id"], title, body)
+        self.render_current_view()
 
     def open_settings_dialog(self) -> None:
-        dlg = SettingsDialog(self.config, self.state.get("settings") or {}, self)
-        if dlg.exec() != QDialog.DialogCode.Accepted:
+        dlg = SettingsDialog(self.config, self.state.get("settings") or {}, None)
+        if self._exec_modal_dialog(dlg) != QDialog.DialogCode.Accepted:
             return
         token, gist_id, repo, screen_name, remind_hours, tz_name = dlg.values()
         old_screen = self.config.screen_name

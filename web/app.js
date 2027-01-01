@@ -2,7 +2,7 @@
   "use strict";
 
   const Core = globalThis.PlannerCore;
-  const APP_VERSION = "3.3.0";
+  const APP_VERSION = "3.3.1";
   const CFG_KEY = "task_organizer_cfg_v3";
   const STATE_KEY = "task_organizer_state_v3";
   const DEFAULT_REPO = "pawelsk/multi-device-planner";
@@ -17,6 +17,7 @@
   let draftRemind = false;
   let editingTaskId = null;
   let editingNoteTarget = null; // { kind: "dev" | "wish", id: string }
+  let pendingIssueNoteIds = new Set();
   let syncInFlight = false;
   let mutationQueued = false;
   let toastTimer = null;
@@ -259,9 +260,14 @@
     }
     container.innerHTML = notes.map((note) => {
       const isDone = Boolean(note.done_at);
-      const issueBtn = note.issue_number
-        ? `<a class="dev-chip issue-link" href="${escapeHtml(note.issue_url || "#")}" target="_blank" rel="noopener">Issue #${note.issue_number}</a>`
-        : `<button type="button" class="dev-chip" data-action="push-issue">→ Issue</button>`;
+      let issueBtn;
+      if (note.issue_number) {
+        issueBtn = `<a class="dev-chip issue-link" href="${escapeHtml(note.issue_url || "#")}" target="_blank" rel="noopener">Issue #${note.issue_number}</a>`;
+      } else if (pendingIssueNoteIds.has(note.id)) {
+        issueBtn = `<button type="button" class="dev-chip" disabled>Wysyłam...</button>`;
+      } else {
+        issueBtn = `<button type="button" class="dev-chip" data-action="push-issue">→ Issue</button>`;
+      }
       return `
         <article class="dev-card ${isDone ? "done" : ""}" data-id="${escapeHtml(note.id)}">
           <div class="dev-text" data-action="dev-edit" title="Dotknij, aby edytować">${escapeHtml(note.text)}</div>
@@ -417,12 +423,17 @@
       showToast("Dodaj GitHub PAT w Ustawieniach");
       return;
     }
+    if (pendingIssueNoteIds.has(note.id) || note.issue_number) {
+      return;
+    }
     const repo = (config.repo || DEFAULT_REPO).trim();
     const parts = repo.split("/");
     if (parts.length !== 2) {
       showToast("Nieprawidłowa nazwa repo (owner/repo)");
       return;
     }
+    pendingIssueNoteIds.add(note.id);
+    render();
     showToast("Wysyłam jako GitHub Issue...");
     try {
       const created = await ghFetch(`https://api.github.com/repos/${encodeURIComponent(parts[0])}/${encodeURIComponent(parts[1])}/issues`, {
@@ -441,6 +452,9 @@
       commitChange();
     } catch (err) {
       showToast(`Issue błąd: ${err.message}`);
+    } finally {
+      pendingIssueNoteIds.delete(note.id);
+      render();
     }
   }
 
