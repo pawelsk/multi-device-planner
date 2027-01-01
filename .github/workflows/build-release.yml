@@ -1,0 +1,72 @@
+name: Build & Release Windows EXE
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "desktop/**"
+      - "run_desktop.py"
+      - "requirements.txt"
+      - "tests/**"
+      - ".github/workflows/build-release.yml"
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: python -m pip install --upgrade pip -r requirements.txt
+
+      - name: Run Python unit tests
+        run: python -m unittest discover -s tests -v
+
+      - name: Compile check
+        run: python -m py_compile run_desktop.py desktop/models.py desktop/parser.py desktop/sync.py desktop/sync_worker.py desktop/main.py notifier/notify.py
+
+      - name: Build TaskOrganizer.exe with PyInstaller
+        run: python -m PyInstaller --clean desktop/TaskOrganizer.spec
+
+      - name: Read app version
+        id: meta
+        shell: pwsh
+        run: |
+          if ("${{ github.ref_type }}" -eq "tag") {
+            $tag = "${{ github.ref_name }}"
+          } else {
+            $ver = python -c "from desktop.version import __version__; print(__version__)"
+            $tag = "v$ver"
+          }
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: TaskOrganizer-${{ steps.meta.outputs.tag }}-windows
+          path: |
+            dist/TaskOrganizer.exe
+            config.example.json
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: Task Organizer ${{ steps.meta.outputs.tag }}
+          generate_release_notes: true
+          files: |
+            dist/TaskOrganizer.exe
+            config.example.json

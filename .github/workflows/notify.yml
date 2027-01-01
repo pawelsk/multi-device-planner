@@ -1,0 +1,42 @@
+name: Daily ntfy Reminders
+
+on:
+  schedule:
+    # Runs hourly at :05 UTC so Europe/Warsaw 09:05 & 18:05 work cleanly in both CET (UTC+1) and CEST (UTC+2).
+    # Changing hours in App Settings (e.g. 08:05, 19:05) needs zero YAML edits!
+    # If you switch to non-:05 minutes (e.g. 08:30), change cron below to `*/15 * * * *`.
+    - cron: "5 * * * *"
+  workflow_dispatch:
+    inputs:
+      force_send:
+        description: "Wyślij testowe powiadomienie natychmiast"
+        required: false
+        type: boolean
+        default: true
+
+concurrency:
+  group: task-organizer-notify
+  cancel-in-progress: false
+
+jobs:
+  notify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run notifier
+        env:
+          GIST_TOKEN: ${{ secrets.GIST_TOKEN }}
+          GIST_ID: ${{ secrets.GIST_ID }}
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          NTFY_SERVER: ${{ secrets.NTFY_SERVER || 'https://ntfy.sh' }}
+          PWA_URL: ${{ vars.PWA_URL || format('https://{0}.github.io/{1}/', github.repository_owner, github.event.repository.name) }}
+          FORCE_SEND: ${{ inputs.force_send && '1' || '0' }}
+        run: python notifier/notify.py

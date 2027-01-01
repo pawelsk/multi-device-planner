@@ -1,0 +1,629 @@
+/* Shared schema, command parser, deadline helpers, and 3-device merge logic for Web PWA.
+ * Mirrors desktop/models.py and desktop/parser.py so PC, laptop, and Android behave identically.
+ * Exposed on globalThis.PlannerCore for both browser <script> and Node.js unit tests.
+ */
+(function (root) {
+  "use strict";
+
+  const SCHEMA_VERSION = 3;
+  const DEFAULT_TIMEZONE = "Europe/Warsaw";
+  const DEFAULT_REMIND_HOURS = ["09:05", "18:05"];
+  const VALID_LISTS = ["EPAM", "PRIV"];
+  const TOMBSTONE_RETENTION_DAYS = 30;
+  const SENT_SLOT_RETENTION_DAYS = 14;
+
+  const WEEKDAYS = {
+    pn: 1, pon: 1,
+    wt: 2,
+    sr: 3, "śr": 3,
+    cz: 4, czw: 4,
+    pt: 5,
+    sb: 6, sob: 6,
+    nd: 0, ndz: 0, niedz: 0
+  };
+
+  const CLEAR_DEADLINE_TOKENS = new Set(["brak", "-", "usun", "usuń", "clear", "none"]);
+  const DATE_TOKEN_RE = /(^|\s)@(dzis|dziś|jutro|pn|pon|wt|sr|śr|cz|czw|pt|sb|sob|nd|ndz|niedz|\d{1,2}\.\d{1,2}|\d{4}-\d{2}-\d{2})(?=$|\s)/gi;
+  const REMIND_TOKEN_RE = /(^|\s)(!|!przyp|@przyp)(?=$|\s)/gi;
+  const TIME_RE = /^([01]\d|2[0-3]):([0-5]\d)$/;
+  const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+  function utcNowIso() {
+    return new Date().toISOString().replace(/\.\d{3}Z$/, "Z");
+  }
+
+  function uuid() {
+    if (root.crypto && typeof root.crypto.randomUUID === "function") {
+      return root.crypto.randomUUID();
+    }
+    return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, (c) => {
+      const r = (Math.random() * 16) | 0;
+      const v = c === "x" ? r : (r & 0x3) | 0x8;
+      return v.toString(16);
+    });
+  }
+
+  function pad2(n) {
+    return String(n).padStart(2, "0");
+  }
+
+  function todayDateStr(tzName) {
+    const tz = tzName || DEFAULT_TIMEZONE;
+    try {
+      const parts = new Intl.DateTimeFormat("en-CA", {
+        timeZone: tz,
+        year: "numeric",
+        month: "2-digit",
+        day: "2-digit"
+      }).formatToParts(new Date());
+      const y = parts.find((p) => p.type === "year").value;
+      const m = parts.find((p) => p.type === "month").value;
+      const d = parts.find((p) => p.type === "day").value;
+      return `${y}-${m}-${d}`;
+    } catch (_err) {
+      const now = new Date();
+      return `${now.getFullYear()}-${pad2(now.getMonth() + 1)}-${pad2(now.getDate())}`;
+    }
+  }
+
+  function isoToLocalDateStr(isoStr, tzName) {
+    if (!isoStr || typeof isoStr !== "string") return null;
+    const ms = Date.parse(isoStr);
+    if (Number.isNaN(ms)) return null;
+    const tz = tzName || DEFAULT_TIMEZONE;
+    try {
+      const parts = new Intl.DateTimeFormat("en-CA", {
+        timeZone: tz,
+        year: "numeric",
+        month: "2-digit",
+        day: "2-digit"
+      }).formatToParts(new Date(ms));
+      const y = parts.find((p) => p.type === "year").value;
+      const m = parts.find((p) => p.type === "month").value;
+      const d = parts.find((p) => p.type === "day").value;
+      return `${y}-${m}-${d}`;
+    } catch (_err) {
+      const dt = new Date(ms);
+      return `${dt.getFullYear()}-${pad2(dt.getMonth() + 1)}-${pad2(dt.getDate())}`;
+    }
+  }
+
+  function parseDateParts(dateStr) {
+    if (!dateStr || !DATE_RE.test(dateStr)) return null;
+    const [y, m, d] = dateStr.split("-").map(Number);
+    const dt = new Date(Date.UTC(y, m - 1, d));
+    if (dt.getUTCFullYear() !== y || dt.getUTCMonth() !== m - 1 || dt.getUTCDate() !== d) {
+      return null;
+    }
+    return dt;
+  }
+
+  function dateUtcToStr(dt) {
+    return `${dt.getUTCFullYear()}-${pad2(dt.getUTCMonth() + 1)}-${pad2(dt.getUTCDate())}`;
+  }
+
+  function addDays(dateStr, days) {
+    const dt = parseDateParts(dateStr);
+    if (!dt) return null;
+    dt.setUTCDate(dt.getUTCDate() + days);
+    return dateUtcToStr(dt);
+  }
+
+  function capitalizeFirst(text) {
+    const cleaned = String(text || "").trim();
+    if (!cleaned) return "";
+    return cleaned[0].toUpperCase() + cleaned.slice(1);
+  }
+
+  function normalizeRemindHours(value) {
+    let parts = [];
+    if (typeof value === "string") {
+      parts = value.split(/[,;\s]+/).map((p) => p.trim()).filter(Boolean);
+    } else if (Array.isArray(value)) {
+      parts = value.map((p) => String(p).trim()).filter(Boolean);
+    } else {
+      return DEFAULT_REMIND_HOURS.slice();
+    }
+    const seen = new Set();
+    const cleaned = [];
+    for (let part of parts) {
+      if (/^\d:[0-5]\d$/.test(part)) part = "0" + part;
+      if (TIME_RE.test(part) && !seen.has(part)) {
+        seen.add(part);
+        cleaned.push(part);
+      }
+    }
+    cleaned.sort();
+    return cleaned.length ? cleaned : DEFAULT_REMIND_HOURS.slice();
+  }
+
+  function normalizeDeadline(value) {
+    if (!value || typeof value !== "string") return null;
+    const raw = value.trim();
+    return parseDateParts(raw) ? raw : null;
+  }
+
+  function parseDeadlineToken(token, todayStr) {
+    if (!token) return null;
+    const refStr = todayStr || todayDateStr();
+    const refDt = parseDateParts(refStr);
+    if (!refDt) return null;
+    const raw = String(token).trim().replace(/^@/, "").toLowerCase();
+    if (raw === "dzis" || raw === "dziś") return refStr;
+    if (raw === "jutro") return addDays(refStr, 1);
+    if (Object.prototype.hasOwnProperty.call(WEEKDAYS, raw)) {
+      const targetWd = WEEKDAYS[raw];
+      let delta = (targetWd - refDt.getUTCDay() + 7) % 7;
+      if (delta === 0) delta = 7;
+      return addDays(refStr, delta);
+    }
+    if (DATE_RE.test(raw)) {
+      return parseDateParts(raw) ? raw : null;
+    }
+    const m = raw.match(/^(\d{1,2})\.(\d{1,2})$/);
+    if (m) {
+      const dayNum = Number(m[1]);
+      const monthNum = Number(m[2]);
+      let candidate = new Date(Date.UTC(refDt.getUTCFullYear(), monthNum - 1, dayNum));
+      if (candidate.getUTCMonth() !== monthNum - 1 || candidate.getUTCDate() !== dayNum) return null;
+      if (candidate.getTime() < refDt.getTime()) {
+        candidate = new Date(Date.UTC(refDt.getUTCFullYear() + 1, monthNum - 1, dayNum));
+        if (candidate.getUTCMonth() !== monthNum - 1 || candidate.getUTCDate() !== dayNum) return null;
+      }
+      return dateUtcToStr(candidate);
+    }
+    return null;
+  }
+
+  function extractDeadlineAndRemind(text, todayStr) {
+    let deadline = null;
+    let remind = false;
+    let working = String(text || "").replace(DATE_TOKEN_RE, (full, prefix, tok) => {
+      const parsed = parseDeadlineToken("@" + tok, todayStr);
+      if (parsed && deadline === null) {
+        deadline = parsed;
+        return prefix || " ";
+      }
+      return full;
+    });
+    working = working.replace(REMIND_TOKEN_RE, (_full, prefix) => {
+      remind = true;
+      return prefix || " ";
+    });
+    working = working.replace(/\s+/g, " ").trim();
+    return { text: working, deadline, remind };
+  }
+
+  function formatDeadlineBadge(deadlineStr, todayStr) {
+    if (!deadlineStr) return { label: "", kind: "none" };
+    const refStr = todayStr || todayDateStr();
+    const dl = parseDateParts(deadlineStr);
+    const ref = parseDateParts(refStr);
+    if (!dl || !ref) return { label: "", kind: "none" };
+    const ddmm = `${pad2(dl.getUTCDate())}.${pad2(dl.getUTCMonth() + 1)}`;
+    if (deadlineStr < refStr) return { label: ddmm, kind: "overdue" };
+    if (deadlineStr === refStr) return { label: "DZIŚ", kind: "today" };
+    if (deadlineStr === addDays(refStr, 1)) return { label: "JUTRO", kind: "tomorrow" };
+    return { label: ddmm, kind: "future" };
+  }
+
+  function parseCommand(raw, todayStr) {
+    const trimmed = String(raw || "").trim();
+    if (!trimmed) return { action: "empty", args: {} };
+    const lower = trimmed.toLowerCase();
+    if (["log", "historia", "hist"].includes(lower)) return { action: "history", args: {} };
+    if (["lista", "back", "zadania"].includes(lower)) return { action: "list", args: {} };
+    if (["dev", "notatki", "notes"].includes(lower)) return { action: "dev", args: {} };
+    if (["ustawienia", "settings", "config"].includes(lower)) return { action: "settings", args: {} };
+
+    const firstSpace = trimmed.search(/\s/);
+    const cmd = (firstSpace === -1 ? trimmed : trimmed.slice(0, firstSpace)).toLowerCase();
+    const rest = firstSpace === -1 ? "" : trimmed.slice(firstSpace).trim();
+
+    if (cmd === "+e") {
+      const ex = extractDeadlineAndRemind(rest, todayStr);
+      const body = capitalizeFirst(ex.text);
+      if (!body) return { action: "error", args: { message: "Podaj treść po +e" } };
+      return { action: "add", args: { list: "EPAM", text: body, deadline: ex.deadline, remind: ex.remind } };
+    }
+    if (cmd === "+p" || cmd === "+" || cmd === "dodaj") {
+      const ex = extractDeadlineAndRemind(rest, todayStr);
+      const body = capitalizeFirst(ex.text);
+      if (!body) return { action: "error", args: { message: `Podaj treść po ${cmd}` } };
+      return { action: "add", args: { list: "PRIV", text: body, deadline: ex.deadline, remind: ex.remind } };
+    }
+    if (cmd === "+d" || cmd === "dev+") {
+      const body = capitalizeFirst(rest);
+      if (!body) return { action: "error", args: { message: "Podaj treść notatki po +d" } };
+      return { action: "add_dev", args: { text: body } };
+    }
+    if (["ok", "done", "zrobione"].includes(cmd)) {
+      const idx = parseInt(rest, 10);
+      if (!Number.isInteger(idx) || idx < 1) return { action: "error", args: { message: "Użycie: ok <nr>" } };
+      return { action: "done", args: { index: idx } };
+    }
+    if (["przyp", "remind", "bell"].includes(cmd)) {
+      const idx = parseInt(rest, 10);
+      if (!Number.isInteger(idx) || idx < 1) return { action: "error", args: { message: "Użycie: przyp <nr>" } };
+      return { action: "toggle_remind", args: { index: idx } };
+    }
+    if (["usun", "usuń", "del"].includes(cmd)) {
+      const idx = parseInt(rest, 10);
+      if (!Number.isInteger(idx) || idx < 1) return { action: "error", args: { message: "Użycie: usun <nr>" } };
+      return { action: "delete", args: { index: idx } };
+    }
+    if (cmd === "termin") {
+      const parts = rest.split(/\s+/);
+      const idx = parseInt(parts[0], 10);
+      const tok = parts.slice(1).join(" ").trim().toLowerCase();
+      if (!Number.isInteger(idx) || idx < 1 || !tok) {
+        return { action: "error", args: { message: "Użycie: termin <nr> <@termin|brak>" } };
+      }
+      if (CLEAR_DEADLINE_TOKENS.has(tok)) return { action: "deadline", args: { index: idx, deadline: null } };
+      const dl = parseDeadlineToken(tok, todayStr);
+      if (!dl) return { action: "error", args: { message: `Nie rozpoznano terminu: ${tok}` } };
+      return { action: "deadline", args: { index: idx, deadline: dl } };
+    }
+    // Plain text fallback (mobile-friendly quick add!)
+    const ex = extractDeadlineAndRemind(trimmed, todayStr);
+    const body = capitalizeFirst(ex.text);
+    if (!body) return { action: "empty", args: {} };
+    return { action: "add_default", args: { text: body, deadline: ex.deadline, remind: ex.remind } };
+  }
+
+  function normalizeTask(raw) {
+    const now = utcNowIso();
+    if (typeof raw === "string") {
+      const text = raw.trim();
+      if (!text) return null;
+      return { id: uuid(), list: "PRIV", text, deadline: null, remind: false, created_at: now, updated_at: now, done_at: null, deleted_at: null, order: null };
+    }
+    if (!raw || typeof raw !== "object") return null;
+    const text = String(raw.text || "").trim();
+    if (!text && !raw.deleted_at) return null;
+    const ln = VALID_LISTS.includes(String(raw.list || "").toUpperCase()) ? String(raw.list).toUpperCase() : "PRIV";
+    const order = (raw.order === null || raw.order === undefined || typeof raw.order === "boolean" || Number.isNaN(Number(raw.order)))
+      ? null
+      : Math.trunc(Number(raw.order));
+    const createdAt = String(raw.created_at || now).trim() || now;
+    const updatedAt = String(raw.updated_at || raw.done_at || createdAt).trim() || createdAt;
+    return {
+      id: String(raw.id || uuid()),
+      list: ln,
+      text,
+      deadline: normalizeDeadline(raw.deadline),
+      remind: Boolean(raw.remind),
+      created_at: createdAt,
+      updated_at: updatedAt,
+      done_at: raw.done_at ? String(raw.done_at).trim() : null,
+      deleted_at: raw.deleted_at ? String(raw.deleted_at).trim() : null,
+      order
+    };
+  }
+
+  function normalizeDevNote(raw) {
+    const now = utcNowIso();
+    if (typeof raw === "string") {
+      const text = raw.trim();
+      if (!text) return null;
+      return { id: uuid(), text, created_at: now, updated_at: now, done_at: null, deleted_at: null, issue_number: null, issue_url: null };
+    }
+    if (!raw || typeof raw !== "object") return null;
+    const text = String(raw.text || "").trim();
+    if (!text && !raw.deleted_at) return null;
+    const createdAt = String(raw.created_at || now).trim() || now;
+    const updatedAt = String(raw.updated_at || raw.done_at || createdAt).trim() || createdAt;
+    const issueNum = (raw.issue_number === null || raw.issue_number === undefined || typeof raw.issue_number === "boolean" || Number.isNaN(Number(raw.issue_number)))
+      ? null
+      : Math.trunc(Number(raw.issue_number));
+    return {
+      id: String(raw.id || uuid()),
+      text,
+      created_at: createdAt,
+      updated_at: updatedAt,
+      done_at: raw.done_at ? String(raw.done_at).trim() : null,
+      deleted_at: raw.deleted_at ? String(raw.deleted_at).trim() : null,
+      issue_number: issueNum,
+      issue_url: raw.issue_url ? String(raw.issue_url).trim() : null
+    };
+  }
+
+  function normalizeSettings(raw) {
+    const obj = raw && typeof raw === "object" ? raw : {};
+    const lastSent = {};
+    if (obj.last_sent_slots && typeof obj.last_sent_slots === "object") {
+      for (const [k, v] of Object.entries(obj.last_sent_slots)) {
+        if (typeof k === "string" && typeof v === "string" && k.trim()) {
+          lastSent[k.trim()] = v.trim();
+        }
+      }
+    }
+    return {
+      timezone: String(obj.timezone || DEFAULT_TIMEZONE).trim() || DEFAULT_TIMEZONE,
+      remind_hours: normalizeRemindHours(obj.remind_hours),
+      settings_updated_at: obj.settings_updated_at ? String(obj.settings_updated_at).trim() : null,
+      last_sent_slots: lastSent
+    };
+  }
+
+  function emptyState() {
+    return {
+      schema_version: SCHEMA_VERSION,
+      updated_at: utcNowIso(),
+      settings: normalizeSettings({}),
+      tasks: [],
+      dev_notes: []
+    };
+  }
+
+  function normalizeState(raw) {
+    if (!raw) return emptyState();
+    let tasksRaw = [];
+    let notesRaw = [];
+    let settingsRaw = {};
+    let updatedAt = utcNowIso();
+    if (Array.isArray(raw)) {
+      tasksRaw = raw;
+    } else if (typeof raw === "object") {
+      tasksRaw = Array.isArray(raw.tasks) ? raw.tasks : [];
+      notesRaw = Array.isArray(raw.dev_notes) ? raw.dev_notes : [];
+      settingsRaw = raw.settings || {};
+      updatedAt = String(raw.updated_at || updatedAt).trim() || updatedAt;
+    }
+    return {
+      schema_version: SCHEMA_VERSION,
+      updated_at: updatedAt,
+      settings: normalizeSettings(settingsRaw),
+      tasks: tasksRaw.map(normalizeTask).filter(Boolean),
+      dev_notes: notesRaw.map(normalizeDevNote).filter(Boolean)
+    };
+  }
+
+  function compareTs(a, b) {
+    const ta = a ? Date.parse(a) : NaN;
+    const tb = b ? Date.parse(b) : NaN;
+    const aValid = !Number.isNaN(ta);
+    const bValid = !Number.isNaN(tb);
+    if (!aValid && !bValid) return 0;
+    if (!aValid) return -1;
+    if (!bValid) return 1;
+    if (ta > tb) return 1;
+    if (ta < tb) return -1;
+    return 0;
+  }
+
+  function pruneTombstones(items, nowMs) {
+    const cutoff = nowMs - TOMBSTONE_RETENTION_DAYS * 86400 * 1000;
+    return items.filter((item) => {
+      if (!item.deleted_at) return true;
+      const ms = Date.parse(item.deleted_at);
+      return Number.isNaN(ms) || ms >= cutoff;
+    });
+  }
+
+  function pruneSentSlots(slots, nowMs) {
+    const cutoff = nowMs - SENT_SLOT_RETENTION_DAYS * 86400 * 1000;
+    const out = {};
+    for (const [k, v] of Object.entries(slots || {})) {
+      const ms = Date.parse(v);
+      if (Number.isNaN(ms) || ms >= cutoff) out[k] = v;
+    }
+    return out;
+  }
+
+  function mergeStates(localRaw, remoteRaw, nowMsOverride) {
+    const local = normalizeState(localRaw);
+    const remote = normalizeState(remoteRaw);
+    const nowMs = typeof nowMsOverride === "number" ? nowMsOverride : Date.now();
+
+    const taskMap = new Map();
+    for (const item of remote.tasks) taskMap.set(item.id, { ...item });
+    for (const item of local.tasks) {
+      const existing = taskMap.get(item.id);
+      if (!existing) {
+        taskMap.set(item.id, { ...item });
+        continue;
+      }
+      const cmp = compareTs(item.updated_at, existing.updated_at);
+      if (cmp > 0 || (cmp === 0 && (Boolean(item.deleted_at) || !Boolean(existing.deleted_at)))) {
+        taskMap.set(item.id, { ...item });
+      }
+    }
+
+    const noteMap = new Map();
+    for (const item of remote.dev_notes) noteMap.set(item.id, { ...item });
+    for (const item of local.dev_notes) {
+      const existing = noteMap.get(item.id);
+      if (!existing) {
+        noteMap.set(item.id, { ...item });
+        continue;
+      }
+      const cmp = compareTs(item.updated_at, existing.updated_at);
+      let winner;
+      let loser;
+      if (cmp > 0 || (cmp === 0 && (Boolean(item.deleted_at) || !Boolean(existing.deleted_at)))) {
+        winner = { ...item };
+        loser = existing;
+      } else {
+        winner = existing;
+        loser = item;
+      }
+      if (winner.issue_number === null && loser.issue_number !== null) winner.issue_number = loser.issue_number;
+      if (!winner.issue_url && loser.issue_url) winner.issue_url = loser.issue_url;
+      noteMap.set(item.id, winner);
+    }
+
+    const sCmp = compareTs(local.settings.settings_updated_at, remote.settings.settings_updated_at);
+    const chosenSet = sCmp >= 0 ? local.settings : remote.settings;
+    const unionSlots = { ...remote.settings.last_sent_slots, ...local.settings.last_sent_slots };
+
+    const latestTs = compareTs(remote.updated_at, local.updated_at) > 0 ? remote.updated_at : local.updated_at;
+    return {
+      schema_version: SCHEMA_VERSION,
+      updated_at: latestTs,
+      settings: {
+        timezone: chosenSet.timezone,
+        remind_hours: chosenSet.remind_hours.slice(),
+        settings_updated_at: chosenSet.settings_updated_at,
+        last_sent_slots: pruneSentSlots(unionSlots, nowMs)
+      },
+      tasks: pruneTombstones(Array.from(taskMap.values()), nowMs),
+      dev_notes: pruneTombstones(Array.from(noteMap.values()), nowMs)
+    };
+  }
+
+  function activeSortCompare(a, b) {
+    const aHasOrder = a.order !== null && a.order !== undefined;
+    const bHasOrder = b.order !== null && b.order !== undefined;
+    if (aHasOrder !== bHasOrder) return aHasOrder ? -1 : 1;
+    if (aHasOrder && bHasOrder && a.order !== b.order) return a.order - b.order;
+    const aDl = a.deadline || "9999-99-99";
+    const bDl = b.deadline || "9999-99-99";
+    if (aDl !== bDl) return aDl.localeCompare(bDl);
+    const ac = a.created_at || "";
+    const bc = b.created_at || "";
+    if (ac !== bc) return ac.localeCompare(bc);
+    return (a.id || "").localeCompare(b.id || "");
+  }
+
+  function partitionTasks(tasks, todayStr, tzName) {
+    const ref = todayStr || todayDateStr(tzName);
+    const active = { EPAM: [], PRIV: [] };
+    const doneToday = { EPAM: [], PRIV: [] };
+    const history = [];
+    for (const task of tasks || []) {
+      if (task.deleted_at) continue;
+      const ln = task.list === "EPAM" ? "EPAM" : "PRIV";
+      if (!task.done_at) {
+        active[ln].push(task);
+      } else if (isoToLocalDateStr(task.done_at, tzName) === ref) {
+        doneToday[ln].push(task);
+      } else {
+        history.push(task);
+      }
+    }
+    for (const ln of VALID_LISTS) {
+      active[ln].sort(activeSortCompare);
+      doneToday[ln].sort((a, b) => (a.done_at || "").localeCompare(b.done_at || ""));
+    }
+    history.sort((a, b) => compareTs(b.done_at, a.done_at));
+    return {
+      EPAM: active.EPAM.concat(doneToday.EPAM),
+      PRIV: active.PRIV.concat(doneToday.PRIV),
+      HISTORY: history
+    };
+  }
+
+  function makeTask(listName, text, deadline, remind) {
+    const now = utcNowIso();
+    return {
+      id: uuid(),
+      list: listName === "EPAM" ? "EPAM" : "PRIV",
+      text: String(text || "").trim(),
+      deadline: normalizeDeadline(deadline),
+      remind: Boolean(remind),
+      created_at: now,
+      updated_at: now,
+      done_at: null,
+      deleted_at: null,
+      order: null
+    };
+  }
+
+  function makeDevNote(text) {
+    const now = utcNowIso();
+    return {
+      id: uuid(),
+      text: String(text || "").trim(),
+      created_at: now,
+      updated_at: now,
+      done_at: null,
+      deleted_at: null,
+      issue_number: null,
+      issue_url: null
+    };
+  }
+
+  function insertTaskRespectingOrder(tasks, newTask) {
+    const active = tasks.filter((t) => !t.deleted_at && !t.done_at && t.list === newTask.list);
+    const usesOrder = active.some((t) => t.order !== null && t.order !== undefined);
+    if (!usesOrder) {
+      tasks.push(newTask);
+      return;
+    }
+    active.sort(activeSortCompare);
+    let insertPos = active.length;
+    if (newTask.deadline) {
+      for (let i = 0; i < active.length; i++) {
+        if (!active[i].deadline || active[i].deadline > newTask.deadline) {
+          insertPos = i;
+          break;
+        }
+      }
+    }
+    active.splice(insertPos, 0, newTask);
+    const now = utcNowIso();
+    active.forEach((item, pos) => {
+      if (item !== newTask && item.order !== pos) {
+        item.order = pos;
+        item.updated_at = now;
+      } else if (item === newTask) {
+        item.order = pos;
+      }
+    });
+    tasks.push(newTask);
+  }
+
+  function moveTaskRelative(tasks, taskId, delta) {
+    const targetTask = tasks.find((t) => t.id === taskId && !t.deleted_at && !t.done_at);
+    if (!targetTask || (delta !== -1 && delta !== 1)) return false;
+    const active = tasks
+      .filter((t) => !t.deleted_at && !t.done_at && t.list === targetTask.list)
+      .sort(activeSortCompare);
+    const cur = active.findIndex((t) => t.id === taskId);
+    const next = cur + delta;
+    if (cur < 0 || next < 0 || next >= active.length) return false;
+    const tmp = active[cur];
+    active[cur] = active[next];
+    active[next] = tmp;
+    const now = utcNowIso();
+    active.forEach((item, pos) => {
+      item.order = pos;
+      item.updated_at = now;
+    });
+    return true;
+  }
+
+  const PlannerCore = {
+    SCHEMA_VERSION,
+    DEFAULT_TIMEZONE,
+    DEFAULT_REMIND_HOURS,
+    utcNowIso,
+    todayDateStr,
+    isoToLocalDateStr,
+    addDays,
+    capitalizeFirst,
+    normalizeRemindHours,
+    normalizeDeadline,
+    parseDeadlineToken,
+    extractDeadlineAndRemind,
+    formatDeadlineBadge,
+    parseCommand,
+    normalizeTask,
+    normalizeDevNote,
+    normalizeSettings,
+    emptyState,
+    normalizeState,
+    mergeStates,
+    partitionTasks,
+    makeTask,
+    makeDevNote,
+    insertTaskRespectingOrder,
+    moveTaskRelative
+  };
+
+  root.PlannerCore = PlannerCore;
+  if (typeof module !== "undefined" && module.exports) {
+    module.exports = PlannerCore;
+  }
+})(typeof globalThis !== "undefined" ? globalThis : this);

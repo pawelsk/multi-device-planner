@@ -1,0 +1,23 @@
+# Local secrets & runtime config (NEVER commit!)
+config.json
+dist/config.json
+*.local.json
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+*.egg-info/
+
+# PyInstaller build outputs
+build/
+dist/
+*.manifest
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

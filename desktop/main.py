@@ -1,0 +1,1342 @@
+"""PySide6 frameless always-on-top desktop widget — Task Organizer v3.0."""
+
+from __future__ import annotations
+
+import copy
+import ctypes
+import os
+import subprocess
+import sys
+import webbrowser
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+from PySide6.QtCore import QEvent, QPoint, QRect, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QAction, QColor, QIcon, QPainter, QPen, QPixmap
+from PySide6.QtWidgets import (
+    QApplication,
+    QComboBox,
+    QDialog,
+    QDialogButtonBox,
+    QFormLayout,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMenu,
+    QMessageBox,
+    QPushButton,
+    QScrollArea,
+    QSizeGrip,
+    QSizePolicy,
+    QStackedWidget,
+    QSystemTrayIcon,
+    QVBoxLayout,
+    QWidget,
+)
+
+from .models import (
+    DEFAULT_REMIND_HOURS,
+    DEFAULT_TIMEZONE,
+    empty_state,
+    make_dev_note,
+    make_task,
+    merge_states,
+    normalize_remind_hours,
+    today_in_tz,
+    utc_now_iso,
+)
+from .parser import (
+    capitalize_first,
+    format_deadline_badge,
+    insert_task_respecting_order,
+    is_task_visible_active,
+    move_task_relative,
+    parse_command,
+    partition_tasks,
+    swap_tasks,
+)
+from .sync import (
+    DEFAULT_REPO,
+    AppConfig,
+    ReleaseUpdater,
+    get_app_dir,
+    load_config,
+    save_config,
+)
+from .sync_worker import GistSyncWorker
+from .version import __version__
+
+BADGE_WIDTH = 52
+MUTEX_NAME = "Local\\TaskOrganizerPySide6Mutex"
+STARTUP_LINK_NAME = "TaskOrganizer.lnk"
+
+# Keep colors synchronized with handoff v2.2 & web PWA.
+BG_MAIN = "#16191e"
+BG_PANEL = "#1b2028"
+BORDER_SUBTLE = "#2d333b"
+TEXT_PRIMARY = "#e6edf3"
+TEXT_MUTED = "#8b949e"
+EPAM_ACCENT = "#58a6ff"
+EPAM_TEXT = "#79c0ff"
+PRIV_ACCENT = "#a371f7"
+PRIV_TEXT = "#c4b5fd"
+DEV_ACCENT = "#3fb950"
+FIRST_EPAM_BORDER = "#f59e0b"
+FIRST_EPAM_BG = "#231d15"
+FIRST_PRIV_BORDER = "#d97706"
+FIRST_PRIV_BG = "#201c16"
+BADGE_OVERDUE = "#f85149"
+BADGE_TODAY = "#fb923c"
+BADGE_TOMORROW = "#e3b341"
+DONE_COLOR = "#466d53"
+
+_SINGLE_INSTANCE_HANDLE = None
+
+
+def _acquire_single_instance_mutex() -> bool:
+    global _SINGLE_INSTANCE_HANDLE
+    if os.name != "nt":
+        return True
+    kernel32 = ctypes.windll.kernel32
+    kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_bool, ctypes.c_wchar_p]
+    kernel32.CreateMutexW.restype = ctypes.c_void_p
+    handle = kernel32.CreateMutexW(None, False, MUTEX_NAME)
+    if not handle:
+        return True
+    _SINGLE_INSTANCE_HANDLE = handle
+    ERROR_ALREADY_EXISTS = 183
+    return kernel32.GetLastError() != ERROR_ALREADY_EXISTS
+
+
+def _enforce_win_topmost(hwnd: int) -> None:
+    if os.name != "nt" or not hwnd:
+        return
+    HWND_TOPMOST = ctypes.c_void_p(-1)
+    SWP_NOMOVE = 0x0002
+    SWP_NOSIZE = 0x0001
+    SWP_NOACTIVATE = 0x0010
+    user32 = ctypes.windll.user32
+    user32.SetWindowPos.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_uint,
+    ]
+    user32.SetWindowPos.restype = ctypes.c_bool
+    user32.SetWindowPos(
+        ctypes.c_void_p(hwnd),
+        HWND_TOPMOST,
+        0,
+        0,
+        0,
+        0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+    )
+
+
+def _startup_link_path() -> Path | None:
+    if os.name != "nt":
+        return None
+    appdata = os.environ.get("APPDATA")
+    if not appdata:
+        return None
+    return Path(appdata) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup" / STARTUP_LINK_NAME
+
+
+def _is_autostart_enabled() -> bool:
+    lnk = _startup_link_path()
+    return bool(lnk and lnk.exists())
+
+
+def _set_autostart(enabled: bool) -> tuple[bool, str]:
+    lnk = _startup_link_path()
+    if lnk is None:
+        return False, "Autostart jest dostępny wyłącznie na Windows."
+    if not enabled:
+        try:
+            if lnk.exists():
+                lnk.unlink()
+            return True, "Wyłączono autostart."
+        except OSError as exc:
+            return False, str(exc)
+
+    target = Path(sys.executable).resolve() if getattr(sys, "frozen", False) else Path(__file__).resolve().parent.parent / "run_desktop.py"
+    workdir = get_app_dir()
+    args = "" if getattr(sys, "frozen", False) else f'"{target}"'
+    exe = str(target) if getattr(sys, "frozen", False) else sys.executable
+
+    ps_lnk = str(lnk).replace("'", "''")
+    ps_exe = exe.replace("'", "''")
+    ps_args = args.replace("'", "''")
+    ps_wd = str(workdir).replace("'", "''")
+    ps_script = (
+        "$WshShell = New-Object -ComObject WScript.Shell; "
+        f"$Shortcut = $WshShell.CreateShortcut('{ps_lnk}'); "
+        f"$Shortcut.TargetPath = '{ps_exe}'; "
+        f"$Shortcut.Arguments = '{ps_args}'; "
+        f"$Shortcut.WorkingDirectory = '{ps_wd}'; "
+        "$Shortcut.Save()"
+    )
+    try:
+        subprocess.run(
+            ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps_script],
+            check=True,
+            capture_output=True,
+        )
+        return True, "Dodano skrót w shell:startup."
+    except Exception as exc:
+        return False, str(exc)
+
+
+def _make_tray_icon() -> QIcon:
+    pixmap = QPixmap(32, 32)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    painter.setBrush(QColor(BG_MAIN))
+    painter.setPen(QPen(QColor(EPAM_ACCENT), 2))
+    painter.drawRoundedRect(2, 2, 28, 28, 7, 7)
+    painter.setPen(QPen(QColor(PRIV_ACCENT), 2.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+    painter.drawLine(9, 12, 23, 12)
+    painter.setPen(QPen(QColor(EPAM_ACCENT), 2.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+    painter.drawLine(9, 19, 18, 19)
+    painter.end()
+    return QIcon(pixmap)
+
+
+def _clear_layout(layout: QVBoxLayout | QHBoxLayout) -> None:
+    """Safely clear Qt layout without ghost overlapping widgets on view switches."""
+    while layout.count():
+        item = layout.takeAt(0)
+        widget = item.widget()
+        if widget is not None:
+            widget.hide()
+            widget.setParent(None)
+            widget.deleteLater()
+        elif item.layout() is not None:
+            _clear_layout(item.layout())
+
+
+class TitleBar(QWidget):
+    drag_finished = Signal()
+
+    def __init__(self, parent_window: "TaskOrganizerWindow"):
+        super().__init__(parent_window)
+        self._win = parent_window
+        self._drag_offset: QPoint | None = None
+        self.setFixedHeight(34)
+
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(10, 4, 6, 2)
+        layout.setSpacing(4)
+
+        self.title_lbl = QLabel("Zadania")
+        self.title_lbl.setToolTip(f"Task Organizer v{__version__}")
+        self.title_lbl.setStyleSheet(f"color: {TEXT_PRIMARY}; font-weight: 600; font-size: 13px;")
+        layout.addWidget(self.title_lbl)
+        layout.addStretch(1)
+
+        self.btn_list = self._icon_btn("☰", "Lista EPAM / PRIV", self._win.show_list_view)
+        self.btn_dev = self._icon_btn("DEV", "Notatki rozwojowe DEV", self._win.show_dev_view, wide=True)
+        self.btn_hist = self._icon_btn("◷", "Historia ukończonych", self._win.show_history_view)
+        self.btn_help = self._icon_btn("?", "Pomoc i skróty", self._win.show_help_view)
+        self.btn_refresh = self._icon_btn("↻", "Odśwież teraz", self._win.manual_refresh)
+        self.btn_settings = self._icon_btn("⚙", "Ustawienia", self._win.open_settings_dialog)
+        self.btn_min = self._icon_btn("–", "Minimalizuj do traya", self._win.hide_to_tray)
+        self.btn_close = self._icon_btn("×", "Zamknij aplikację", self._win.force_quit, danger=True)
+
+        for btn in (
+            self.btn_list,
+            self.btn_dev,
+            self.btn_hist,
+            self.btn_help,
+            self.btn_refresh,
+            self.btn_settings,
+            self.btn_min,
+            self.btn_close,
+        ):
+            layout.addWidget(btn)
+
+    def _icon_btn(self, text: str, tip: str, slot: Any, danger: bool = False, wide: bool = False) -> QPushButton:
+        btn = QPushButton(text)
+        btn.setToolTip(tip)
+        btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn.setFixedSize(34 if wide else 24, 24)
+        hover_bg = "#6e2c2c" if danger else "#2d333b"
+        font_sz = "10px" if wide else "13px"
+        btn.setStyleSheet(
+            f"""
+            QPushButton {{
+                background: transparent;
+                color: {TEXT_MUTED};
+                border: none;
+                border-radius: 5px;
+                font-size: {font_sz};
+                font-weight: 600;
+            }}
+            QPushButton:hover {{
+                background: {hover_bg};
+                color: {TEXT_PRIMARY};
+            }}
+            """
+        )
+        btn.clicked.connect(slot)
+        return btn
+
+    def mousePressEvent(self, event: Any) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._drag_offset = event.globalPosition().toPoint() - self._win.frameGeometry().topLeft()
+            event.accept()
+
+    def mouseMoveEvent(self, event: Any) -> None:
+        if self._drag_offset is not None and event.buttons() & Qt.MouseButton.LeftButton:
+            self._win.move(event.globalPosition().toPoint() - self._drag_offset)
+            event.accept()
+
+    def mouseReleaseEvent(self, event: Any) -> None:
+        if self._drag_offset is not None:
+            self._drag_offset = None
+            self.drag_finished.emit()
+            event.accept()
+
+
+class SettingsDialog(QDialog):
+    def __init__(self, cfg: AppConfig, state_settings: dict[str, Any], parent: QWidget | None = None):
+        super().__init__(parent)
+        self.setWindowTitle("Ustawienia — Task Organizer")
+        self.setMinimumWidth(410)
+        self.setStyleSheet(
+            f"""
+            QDialog {{ background: {BG_MAIN}; color: {TEXT_PRIMARY}; }}
+            QLabel {{ color: {TEXT_PRIMARY}; font-size: 12px; }}
+            QLineEdit, QComboBox {{
+                background: {BG_PANEL};
+                color: {TEXT_PRIMARY};
+                border: 1px solid {BORDER_SUBTLE};
+                border-radius: 6px;
+                padding: 5px 8px;
+                font-size: 12px;
+            }}
+            QPushButton {{
+                background: #2d333b;
+                color: {TEXT_PRIMARY};
+                border: 1px solid #444c56;
+                border-radius: 6px;
+                padding: 5px 12px;
+            }}
+            QPushButton:hover {{ background: #3b4450; }}
+            """
+        )
+
+        layout = QVBoxLayout(self)
+        form = QFormLayout()
+        form.setSpacing(8)
+
+        self.token_edit = QLineEdit(cfg.github_token)
+        self.token_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.token_edit.setPlaceholderText("ghp_... (gist + repo issues)")
+        form.addRow("GitHub PAT:", self.token_edit)
+
+        self.gist_edit = QLineEdit(cfg.gist_id)
+        self.gist_edit.setPlaceholderText("ID prywatnego Gista")
+        form.addRow("Gist ID:", self.gist_edit)
+
+        self.repo_edit = QLineEdit(cfg.github_repo or DEFAULT_REPO)
+        self.repo_edit.setPlaceholderText("owner/repo (dla Issues i aktualizacji)")
+        form.addRow("GitHub Repo:", self.repo_edit)
+
+        self.screen_combo = QComboBox()
+        self.screen_combo.setEditable(True)
+        self.screen_combo.addItem("")
+        for s in QApplication.screens():
+            self.screen_combo.addItem(s.name())
+            model = s.model()
+            if model and model != s.name():
+                self.screen_combo.addItem(model)
+        self.screen_combo.setCurrentText(cfg.screen_name)
+        form.addRow("Monitor (KVM):", self.screen_combo)
+
+        remind_str = ", ".join(state_settings.get("remind_hours") or DEFAULT_REMIND_HOURS)
+        self.remind_edit = QLineEdit(remind_str)
+        self.remind_edit.setPlaceholderText("09:05, 18:05")
+        form.addRow("Godziny push (ntfy):", self.remind_edit)
+
+        self.tz_edit = QLineEdit(state_settings.get("timezone") or DEFAULT_TIMEZONE)
+        form.addRow("Strefa czasowa:", self.tz_edit)
+
+        layout.addLayout(form)
+
+        note = QLabel(
+            "Zmiana godzin push zapisuje się w Giście i działa dla workflow notify.yml.\n"
+            "Dla innych minut niż :05 zaktualizuj cron w .github/workflows/notify.yml."
+        )
+        note.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 11px;")
+        note.setWordWrap(True)
+        layout.addWidget(note)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def values(self) -> tuple[str, str, str, str, list[str], str]:
+        return (
+            self.token_edit.text().strip(),
+            self.gist_edit.text().strip(),
+            self.repo_edit.text().strip() or DEFAULT_REPO,
+            self.screen_combo.currentText().strip(),
+            normalize_remind_hours(self.remind_edit.text()),
+            self.tz_edit.text().strip() or DEFAULT_TIMEZONE,
+        )
+
+
+class TaskOrganizerWindow(QWidget):
+    def __init__(self):
+        super().__init__()
+        self.config: AppConfig = load_config()
+        self.state: dict[str, Any] = empty_state()
+        self._mutation_seq = 0
+        self._current_view = "list"  # list | dev | history | help
+        self._history_filter = ""
+        self._visible_tasks: list[dict[str, Any]] = []
+        self._history_tasks: list[dict[str, Any]] = []
+        self._last_sync_label = "—"
+        self._last_sync_status = "lokalnie" if not self.config.is_configured else "łączenie..."
+        self._last_day = today_in_tz(self._tz())
+        self._hidden_to_tray = False
+        self._available_update: dict[str, Any] | None = None
+        self._quitting = False
+
+        self._setup_window()
+        self._build_ui()
+        self._setup_tray()
+        self._setup_worker_and_timers()
+        self.restore_position(initial=True)
+        self.render_current_view()
+
+        if self.config.is_configured:
+            self._queue_fetch()
+        self.worker.request_update_check(manual=False)
+
+    def _tz(self) -> str:
+        return str((self.state.get("settings") or {}).get("timezone") or DEFAULT_TIMEZONE)
+
+    def _setup_window(self) -> None:
+        self.setWindowTitle(f"Task Organizer v{__version__}")
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.resize(372, 460)
+        self.setMinimumSize(296, 250)
+
+    def _build_ui(self) -> None:
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+
+        self.frame = QFrame(self)
+        self.frame.setObjectName("MainFrame")
+        self.frame.setStyleSheet(
+            f"""
+            QFrame#MainFrame {{
+                background-color: {BG_MAIN};
+                border: 1px solid {BORDER_SUBTLE};
+                border-radius: 10px;
+            }}
+            QScrollArea {{
+                background: transparent;
+                border: none;
+            }}
+            QScrollBar:vertical {{
+                width: 6px;
+                background: transparent;
+            }}
+            QScrollBar::handle:vertical {{
+                background: #30363d;
+                border-radius: 3px;
+                min-height: 20px;
+            }}
+            """
+        )
+        outer.addWidget(self.frame)
+
+        root = QVBoxLayout(self.frame)
+        root.setContentsMargins(2, 2, 2, 4)
+        root.setSpacing(4)
+
+        self.title_bar = TitleBar(self)
+        self.title_bar.drag_finished.connect(self._save_dragged_position)
+        root.addWidget(self.title_bar)
+
+        self.stack = QStackedWidget()
+        root.addWidget(self.stack, 1)
+
+        # Page 0: Independent EPAM & PRIV scroll areas (never one shared scroll!)
+        list_page = QWidget()
+        list_layout = QVBoxLayout(list_page)
+        list_layout.setContentsMargins(8, 0, 8, 2)
+        list_layout.setSpacing(6)
+
+        epam_hdr = QLabel("EPAM")
+        epam_hdr.setStyleSheet(f"color: {EPAM_ACCENT}; font-size: 10px; font-weight: 700; letter-spacing: 1px;")
+        list_layout.addWidget(epam_hdr)
+
+        self.epam_scroll = QScrollArea()
+        self.epam_scroll.setWidgetResizable(True)
+        self.epam_scroll.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self.epam_scroll.setMinimumHeight(60)
+        self.epam_container = QWidget()
+        self.epam_container.setStyleSheet("background: transparent;")
+        self.epam_layout = QVBoxLayout(self.epam_container)
+        self.epam_layout.setContentsMargins(0, 0, 2, 0)
+        self.epam_layout.setSpacing(4)
+        self.epam_scroll.setWidget(self.epam_container)
+        list_layout.addWidget(self.epam_scroll, 1)
+
+        sep = QFrame()
+        sep.setFrameShape(QFrame.Shape.HLine)
+        sep.setStyleSheet(f"background: {BORDER_SUBTLE}; max-height: 1px; border: none;")
+        list_layout.addWidget(sep)
+
+        priv_hdr = QLabel("PRIV")
+        priv_hdr.setStyleSheet(f"color: {PRIV_ACCENT}; font-size: 10px; font-weight: 700; letter-spacing: 1px;")
+        list_layout.addWidget(priv_hdr)
+
+        self.priv_scroll = QScrollArea()
+        self.priv_scroll.setWidgetResizable(True)
+        self.priv_scroll.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self.priv_scroll.setMinimumHeight(60)
+        self.priv_container = QWidget()
+        self.priv_container.setStyleSheet("background: transparent;")
+        self.priv_layout = QVBoxLayout(self.priv_container)
+        self.priv_layout.setContentsMargins(0, 0, 2, 0)
+        self.priv_layout.setSpacing(4)
+        self.priv_scroll.setWidget(self.priv_container)
+        list_layout.addWidget(self.priv_scroll, 1)
+
+        self.stack.addWidget(list_page)
+
+        # Page 1: Auxiliary view (DEV / History / Help)
+        aux_page = QWidget()
+        aux_outer = QVBoxLayout(aux_page)
+        aux_outer.setContentsMargins(8, 0, 8, 2)
+        aux_outer.setSpacing(4)
+        self.aux_scroll = QScrollArea()
+        self.aux_scroll.setWidgetResizable(True)
+        self.aux_container = QWidget()
+        self.aux_container.setStyleSheet("background: transparent;")
+        self.aux_layout = QVBoxLayout(self.aux_container)
+        self.aux_layout.setContentsMargins(0, 0, 2, 0)
+        self.aux_layout.setSpacing(5)
+        self.aux_scroll.setWidget(self.aux_container)
+        aux_outer.addWidget(self.aux_scroll, 1)
+        self.stack.addWidget(aux_page)
+
+        # Command bar
+        cmd_wrap = QHBoxLayout()
+        cmd_wrap.setContentsMargins(8, 2, 8, 2)
+        self.cmd_input = QLineEdit()
+        self.cmd_input.setPlaceholderText("+e/@jutro/! | +p | +d | ok 1 | przyp 1 | pomoc")
+        self.cmd_input.setStyleSheet(
+            f"""
+            QLineEdit {{
+                background: {BG_PANEL};
+                color: {TEXT_PRIMARY};
+                border: 1px solid {BORDER_SUBTLE};
+                border-radius: 7px;
+                padding: 6px 9px;
+                font-size: 12px;
+            }}
+            QLineEdit:focus {{ border-color: {EPAM_ACCENT}; }}
+            """
+        )
+        self.cmd_input.returnPressed.connect(self._on_command_submit)
+        cmd_wrap.addWidget(self.cmd_input)
+        root.addLayout(cmd_wrap)
+
+        # Feedback line
+        self.feedback_lbl = QLabel("")
+        self.feedback_lbl.setContentsMargins(10, 0, 10, 0)
+        self.feedback_lbl.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 10px;")
+        self.feedback_lbl.hide()
+        root.addWidget(self.feedback_lbl)
+
+        # Footer
+        footer = QHBoxLayout()
+        footer.setContentsMargins(10, 0, 4, 0)
+        footer.setSpacing(6)
+        self.status_lbl = QLabel("")
+        self.status_lbl.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 10px;")
+        footer.addWidget(self.status_lbl, 1)
+
+        self.update_btn = QPushButton("")
+        self.update_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.update_btn.setStyleSheet(
+            f"background: transparent; border: none; color: {BADGE_TODAY}; font-size: 10px; font-weight: 600;"
+        )
+        self.update_btn.clicked.connect(self._install_or_open_update)
+        self.update_btn.hide()
+        footer.addWidget(self.update_btn)
+
+        self.log_btn = QPushButton("log (0)")
+        self.log_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.log_btn.setStyleSheet(
+            f"background: transparent; border: none; color: {TEXT_MUTED}; font-size: 10px;"
+        )
+        self.log_btn.clicked.connect(self.show_history_view)
+        footer.addWidget(self.log_btn)
+
+        interval_lbl = QLabel(f"co {self.config.sync_interval_sec}s")
+        interval_lbl.setStyleSheet(f"color: #5c6673; font-size: 10px;")
+        footer.addWidget(interval_lbl)
+
+        grip = QSizeGrip(self.frame)
+        grip.setFixedSize(12, 12)
+        footer.addWidget(grip, 0, Qt.AlignmentFlag.AlignBottom | Qt.AlignmentFlag.AlignRight)
+        root.addLayout(footer)
+
+    def _setup_tray(self) -> None:
+        self.tray = QSystemTrayIcon(_make_tray_icon(), self)
+        self.tray.setToolTip(f"Task Organizer v{__version__}")
+        menu = QMenu()
+
+        act_show = QAction("Pokaż / Ukryj", self)
+        act_show.triggered.connect(self._toggle_tray_visibility)
+        menu.addAction(act_show)
+
+        act_sync = QAction("Odśwież teraz", self)
+        act_sync.triggered.connect(self.manual_refresh)
+        menu.addAction(act_sync)
+
+        act_settings = QAction("Ustawienia...", self)
+        act_settings.triggered.connect(self.open_settings_dialog)
+        menu.addAction(act_settings)
+
+        self.act_update = QAction("Sprawdź aktualizacje", self)
+        self.act_update.triggered.connect(lambda: self.worker.request_update_check(manual=True))
+        menu.addAction(self.act_update)
+
+        if os.name == "nt":
+            self.act_autostart = QAction("Uruchamiaj z Windows", self)
+            self.act_autostart.setCheckable(True)
+            self.act_autostart.setChecked(_is_autostart_enabled())
+            self.act_autostart.triggered.connect(self._toggle_autostart)
+            menu.addAction(self.act_autostart)
+
+        menu.addSeparator()
+        act_quit = QAction("Zamknij", self)
+        act_quit.triggered.connect(self.force_quit)
+        menu.addAction(act_quit)
+
+        self.tray.setContextMenu(menu)
+        self.tray.activated.connect(self._on_tray_activated)
+        self.tray.show()
+
+    def _setup_worker_and_timers(self) -> None:
+        self.worker = GistSyncWorker(self.config, self)
+        self.worker.fetched.connect(self._on_fetched)
+        self.worker.saved.connect(self._on_saved)
+        self.worker.sync_error.connect(self._on_sync_error)
+        self.worker.issue_created.connect(self._on_issue_created)
+        self.worker.issue_error.connect(self._on_issue_error)
+        self.worker.update_available.connect(self._on_update_available)
+        self.worker.update_checked_none.connect(lambda: self._show_feedback("Masz najnowszą wersję."))
+        self.worker.start()
+
+        self._sync_timer = QTimer(self)
+        self._sync_timer.timeout.connect(self._queue_fetch)
+        self._sync_timer.start(self.config.sync_interval_sec * 1000)
+
+        self._topmost_timer = QTimer(self)
+        self._topmost_timer.timeout.connect(self.ensure_topmost)
+        self._topmost_timer.start(3000)
+
+        self._screen_timer = QTimer(self)
+        self._screen_timer.timeout.connect(lambda: self.restore_position(initial=False))
+        self._screen_timer.start(5000)
+
+        self._midnight_timer = QTimer(self)
+        self._midnight_timer.timeout.connect(self._check_midnight_rollover)
+        self._midnight_timer.start(60000)
+
+        app = QApplication.instance()
+        if app is not None:
+            app.screenAdded.connect(lambda _: self.restore_position(initial=False))
+            app.screenRemoved.connect(lambda _: self.restore_position(initial=False))
+
+    def _screen_by_name(self, target_name: str) -> Any:
+        screens = QApplication.screens()
+        if not screens:
+            return None
+        needle = target_name.strip().lower()
+        if needle:
+            for scr in screens:
+                if scr.name().lower() == needle or (scr.model() and scr.model().lower() == needle):
+                    return scr
+            for scr in screens:
+                if needle in scr.name().lower() or (scr.model() and needle in scr.model().lower()):
+                    return scr
+        primary = QApplication.primaryScreen()
+        for scr in screens:
+            if scr != primary:
+                return scr
+        return primary or screens[0]
+
+    def restore_position(self, initial: bool = False) -> None:
+        if self._hidden_to_tray or self._quitting:
+            return
+        scr = self._screen_by_name(self.config.screen_name)
+        if scr is None:
+            return
+        avail: QRect = scr.availableGeometry()
+        if initial and self.config.x is not None and self.config.y is not None:
+            target = QPoint(self.config.x, self.config.y)
+            if any(s.availableGeometry().contains(target) for s in QApplication.screens()):
+                self.move(target)
+                return
+        if not initial:
+            if any(s.availableGeometry().intersects(self.frameGeometry()) for s in QApplication.screens()):
+                return
+        self.move(avail.right() - self.width() - 16, avail.top() + 16)
+
+    def _save_dragged_position(self) -> None:
+        pos = self.frameGeometry().topLeft()
+        self.config.x = pos.x()
+        self.config.y = pos.y()
+        try:
+            save_config(self.config)
+        except OSError:
+            pass
+
+    def ensure_topmost(self) -> None:
+        if self._hidden_to_tray or self._quitting or not self.isVisible():
+            return
+        _enforce_win_topmost(int(self.winId()))
+
+    def _check_midnight_rollover(self) -> None:
+        now_day = today_in_tz(self._tz())
+        if now_day != self._last_day:
+            self._last_day = now_day
+            self.render_current_view()
+
+    def _show_feedback(self, msg: str, error: bool = False) -> None:
+        color = BADGE_OVERDUE if error else TEXT_MUTED
+        self.feedback_lbl.setStyleSheet(f"color: {color}; font-size: 10px;")
+        self.feedback_lbl.setText(msg)
+        self.feedback_lbl.show()
+        QTimer.singleShot(5000, lambda: self.feedback_lbl.hide() if self.feedback_lbl.text() == msg else None)
+
+    def _update_footer(self) -> None:
+        parts = partition_tasks(self.state["tasks"], tz_name=self._tz())
+        self.log_btn.setText(f"log ({len(parts['HISTORY'])})")
+        self.status_lbl.setText(f"{self._last_sync_label} · {self._last_sync_status}")
+
+    def _queue_fetch(self) -> None:
+        if not self.config.is_configured:
+            return
+        self.worker.request_fetch(self._mutation_seq)
+
+    def _commit_mutation(self) -> None:
+        self._mutation_seq += 1
+        self.state["updated_at"] = utc_now_iso()
+        self.render_current_view()
+        if self.config.is_configured:
+            self._last_sync_status = "zapis..."
+            self._update_footer()
+            self.worker.request_save(self.state, self._mutation_seq)
+        else:
+            self._last_sync_status = "lokalnie (brak Gist)"
+            self._update_footer()
+
+    def manual_refresh(self) -> None:
+        self._last_sync_status = "odświeżam..."
+        self._update_footer()
+        self._queue_fetch()
+
+    def _on_fetched(self, remote_state: dict[str, Any], seq: int) -> None:
+        if seq != self._mutation_seq:
+            return
+        self.state = merge_states(self.state, remote_state) if self._mutation_seq > 0 else remote_state
+        self._last_sync_label = datetime.now().strftime("%H:%M:%S")
+        self._last_sync_status = "OK"
+        self.render_current_view()
+
+    def _on_saved(self, merged_state: dict[str, Any], seq: int) -> None:
+        if seq != self._mutation_seq:
+            return
+        self.state = merged_state
+        self._last_sync_label = datetime.now().strftime("%H:%M:%S")
+        self._last_sync_status = "OK"
+        self.render_current_view()
+
+    def _on_sync_error(self, msg: str) -> None:
+        self._last_sync_status = "błąd"
+        self._update_footer()
+        self._show_feedback(msg[:120], error=True)
+
+    def _on_issue_created(self, note_id: str, issue_num: int, issue_url: str) -> None:
+        for note in self.state["dev_notes"]:
+            if note["id"] == note_id:
+                note["issue_number"] = issue_num
+                note["issue_url"] = issue_url
+                note["updated_at"] = utc_now_iso()
+                break
+        self._show_feedback(f"Utworzono Issue #{issue_num}")
+        self._commit_mutation()
+
+    def _on_issue_error(self, _note_id: str, msg: str) -> None:
+        self._show_feedback(f"Issue błąd: {msg[:100]}", error=True)
+
+    def _on_update_available(self, info: dict[str, Any]) -> None:
+        self._available_update = info
+        self.update_btn.setText(f"Nowa wersja {info['tag']}")
+        self.update_btn.show()
+        self.act_update.setText(f"Pobierz aktualizację {info['tag']}")
+
+    def _install_or_open_update(self) -> None:
+        if not self._available_update:
+            self.worker.request_update_check(manual=True)
+            return
+        info = self._available_update
+        dl_url = info.get("download_url") or ""
+        if not dl_url or not getattr(sys, "frozen", False):
+            if info.get("html_url"):
+                webbrowser.open(info["html_url"])
+            return
+        reply = QMessageBox.question(
+            self,
+            "Aktualizacja Task Organizer",
+            f"Pobrać i uruchomić wersję {info['tag']}?\nAplikacja zamknie się na kilka sekund i uruchomi ponownie.",
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            exe_path = Path(sys.executable).resolve()
+            new_exe = exe_path.parent / "TaskOrganizer.new.exe"
+            updater = ReleaseUpdater(self.config.update_repo, self.config.github_token)
+            updater.download_asset(dl_url, new_exe, asset_api_url=str(info.get("asset_api_url") or ""))
+            bat_path = exe_path.parent / "_apply_update.bat"
+            bat_content = (
+                "@echo off\n"
+                "timeout /t 2 /nobreak >nul\n"
+                f'move /Y "{new_exe}" "{exe_path}" >nul\n'
+                f'start "" "{exe_path}"\n'
+                'del "%~f0"\n'
+            )
+            bat_path.write_text(bat_content, encoding="utf-8")
+            subprocess.Popen(["cmd", "/c", str(bat_path)], cwd=str(exe_path.parent))
+            self.force_quit()
+        except Exception as exc:
+            self._show_feedback(f"Błąd aktualizacji: {exc}", error=True)
+
+    # Views
+    def show_list_view(self) -> None:
+        self._current_view = "list"
+        self.stack.setCurrentIndex(0)
+        self.render_current_view()
+
+    def show_dev_view(self) -> None:
+        self._current_view = "dev"
+        self.stack.setCurrentIndex(1)
+        self.render_current_view()
+
+    def show_history_view(self) -> None:
+        self._current_view = "history"
+        self.stack.setCurrentIndex(1)
+        self.render_current_view()
+
+    def show_help_view(self) -> None:
+        self._current_view = "help"
+        self.stack.setCurrentIndex(1)
+        self.render_current_view()
+
+    def render_current_view(self) -> None:
+        parts = partition_tasks(self.state["tasks"], tz_name=self._tz())
+        self._visible_tasks = parts["EPAM"] + parts["PRIV"]
+        self._history_tasks = parts["HISTORY"]
+
+        if self._current_view == "list":
+            self.stack.setCurrentIndex(0)
+            self._render_task_section(self.epam_layout, parts["EPAM"], "EPAM", 1)
+            self._render_task_section(self.priv_layout, parts["PRIV"], "PRIV", len(parts["EPAM"]) + 1)
+        elif self._current_view == "dev":
+            self.stack.setCurrentIndex(1)
+            self._render_dev_view()
+        elif self._current_view == "history":
+            self.stack.setCurrentIndex(1)
+            self._render_history_view()
+        else:
+            self.stack.setCurrentIndex(1)
+            self._render_help_view()
+        self._update_footer()
+
+    def _render_task_section(
+        self,
+        layout: QVBoxLayout,
+        items: list[dict[str, Any]],
+        list_name: str,
+        start_idx: int,
+    ) -> None:
+        _clear_layout(layout)
+        if not items:
+            empty = QLabel("Brak zadań")
+            empty.setStyleSheet(f"color: #5c6673; font-size: 11px; padding: 6px 2px;")
+            layout.addWidget(empty)
+            layout.addStretch(1)
+            return
+
+        first_active_marked = False
+        for offset, task in enumerate(items):
+            num = start_idx + offset
+            is_done = bool(task.get("done_at"))
+            is_first = (not is_done) and (not first_active_marked)
+            if is_first:
+                first_active_marked = True
+            layout.addWidget(self._build_task_row(task, num, list_name, is_first, is_done))
+        layout.addStretch(1)
+
+    def _build_task_row(
+        self,
+        task: dict[str, Any],
+        num: int,
+        list_name: str,
+        is_first: bool,
+        is_done: bool,
+    ) -> QFrame:
+        row = QFrame()
+        if is_first:
+            border = FIRST_EPAM_BORDER if list_name == "EPAM" else FIRST_PRIV_BORDER
+            bg = FIRST_EPAM_BG if list_name == "EPAM" else FIRST_PRIV_BG
+            row.setStyleSheet(
+                f"QFrame {{ background: {bg}; border-left: 2px solid {border}; border-radius: 5px; }}"
+            )
+        else:
+            row.setStyleSheet("QFrame { background: transparent; border-radius: 5px; }")
+
+        hl = QHBoxLayout(row)
+        hl.setContentsMargins(5, 3, 4, 3)
+        hl.setSpacing(5)
+
+        idx_lbl = QLabel(f"{num}")
+        idx_lbl.setFixedWidth(18)
+        idx_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        idx_lbl.setStyleSheet(f"color: {DONE_COLOR if is_done else TEXT_MUTED}; font-size: 11px; border: none; background: transparent;")
+        hl.addWidget(idx_lbl)
+
+        txt_lbl = QLabel(task["text"])
+        txt_lbl.setWordWrap(True)
+        txt_lbl.setStyleSheet(
+            f"""
+            color: {DONE_COLOR if is_done else TEXT_PRIMARY};
+            font-size: 12px;
+            {'text-decoration: line-through;' if is_done else ''}
+            border: none;
+            background: transparent;
+            """
+        )
+        hl.addWidget(txt_lbl, 1)
+
+        bell_btn = QPushButton("🔔" if task.get("remind") else "·")
+        bell_btn.setFixedSize(20, 20)
+        bell_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        bell_btn.setToolTip("Przypomnienie push na Androidzie (09:05 / 18:05)")
+        bell_btn.setStyleSheet(
+            f"background: transparent; border: none; font-size: 11px; color: {BADGE_TODAY if task.get('remind') else '#484f58'};"
+        )
+        bell_btn.clicked.connect(lambda _=False, tid=task["id"]: self._toggle_remind_by_id(tid))
+        hl.addWidget(bell_btn)
+
+        if is_done:
+            badge_text, badge_color = "✓", DONE_COLOR
+        else:
+            label, kind = format_deadline_badge(task.get("deadline"), today=today_in_tz(self._tz()))
+            badge_text = label
+            badge_color = {
+                "overdue": BADGE_OVERDUE,
+                "today": BADGE_TODAY,
+                "tomorrow": BADGE_TOMORROW,
+                "future": TEXT_MUTED,
+            }.get(kind, "transparent")
+
+        badge = QLabel(badge_text)
+        badge.setFixedWidth(BADGE_WIDTH)
+        badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        badge.setStyleSheet(f"color: {badge_color}; font-size: 10px; font-weight: 700; border: none; background: transparent;")
+        hl.addWidget(badge)
+        return row
+
+    def _render_dev_view(self) -> None:
+        _clear_layout(self.aux_layout)
+        hdr = QLabel("NOTATKI ROZWOJOWE (DEV)")
+        hdr.setStyleSheet(f"color: {DEV_ACCENT}; font-size: 10px; font-weight: 700; letter-spacing: 1px;")
+        self.aux_layout.addWidget(hdr)
+
+        notes = [n for n in self.state["dev_notes"] if not n.get("deleted_at")]
+        notes.sort(key=lambda n: (bool(n.get("done_at")), n.get("created_at") or ""), reverse=False)
+        if not notes:
+            empty = QLabel("Brak notatek DEV. Dodaj tutaj albo komendą: +d <treść>")
+            empty.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 11px; padding: 8px 0;")
+            empty.setWordWrap(True)
+            self.aux_layout.addWidget(empty)
+        for note in notes:
+            card = QFrame()
+            card.setStyleSheet(f"QFrame {{ background: {BG_PANEL}; border: 1px solid {BORDER_SUBTLE}; border-radius: 6px; }}")
+            vl = QVBoxLayout(card)
+            vl.setContentsMargins(7, 5, 7, 5)
+            vl.setSpacing(4)
+            is_done = bool(note.get("done_at"))
+            lbl = QLabel(note["text"])
+            lbl.setWordWrap(True)
+            lbl.setStyleSheet(
+                f"color: {DONE_COLOR if is_done else TEXT_PRIMARY}; font-size: 12px; border: none;"
+                + (" text-decoration: line-through;" if is_done else "")
+            )
+            vl.addWidget(lbl)
+
+            actions = QHBoxLayout()
+            actions.setSpacing(6)
+            done_btn = self._small_btn("✓" if not is_done else "↩", lambda _=False, nid=note["id"]: self._toggle_dev_done(nid))
+            actions.addWidget(done_btn)
+
+            if note.get("issue_number"):
+                issue_lbl = QPushButton(f"Issue #{note['issue_number']}")
+                issue_lbl.setCursor(Qt.CursorShape.PointingHandCursor)
+                issue_lbl.setStyleSheet(f"background: transparent; border: none; color: {EPAM_TEXT}; font-size: 10px;")
+                url = note.get("issue_url") or ""
+                issue_lbl.clicked.connect(lambda _=False, u=url: webbrowser.open(u) if u else None)
+                actions.addWidget(issue_lbl)
+            else:
+                push_btn = self._small_btn("→ Issue", lambda _=False, n=note: self._push_note_to_issue(n))
+                actions.addWidget(push_btn)
+
+            actions.addStretch(1)
+            del_btn = self._small_btn("✕", lambda _=False, nid=note["id"]: self._delete_dev_note(nid))
+            actions.addWidget(del_btn)
+            vl.addLayout(actions)
+            self.aux_layout.addWidget(card)
+        self.aux_layout.addStretch(1)
+
+    def _render_history_view(self) -> None:
+        _clear_layout(self.aux_layout)
+        title = "HISTORIA"
+        if self._history_filter:
+            title += f" (filtr: {self._history_filter})"
+        hdr = QLabel(title)
+        hdr.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 10px; font-weight: 700; letter-spacing: 1px;")
+        self.aux_layout.addWidget(hdr)
+
+        filtered = self._history_tasks
+        if self._history_filter:
+            needle = self._history_filter.lower()
+            filtered = [
+                t for t in filtered
+                if needle in t["text"].lower() or needle in t["list"].lower()
+            ]
+        if not filtered:
+            empty = QLabel("Pusto.")
+            empty.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 11px;")
+            self.aux_layout.addWidget(empty)
+        for idx, task in enumerate(filtered, start=1):
+            row = QFrame()
+            row.setStyleSheet(f"QFrame {{ background: {BG_PANEL}; border-radius: 5px; }}")
+            hl = QHBoxLayout(row)
+            hl.setContentsMargins(6, 4, 6, 4)
+            color = EPAM_ACCENT if task["list"] == "EPAM" else PRIV_ACCENT
+            lbl = QLabel(f"<span style='color:{color};font-weight:700'>{idx}. {task['list']}</span> {task['text']}")
+            lbl.setTextFormat(Qt.TextFormat.RichText)
+            lbl.setWordWrap(True)
+            lbl.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 11px; border: none;")
+            hl.addWidget(lbl, 1)
+            restore_btn = self._small_btn("↩ przywróć", lambda _=False, tid=task["id"]: self._restore_task_by_id(tid))
+            hl.addWidget(restore_btn)
+            self.aux_layout.addWidget(row)
+        self.aux_layout.addStretch(1)
+
+    def _render_help_view(self) -> None:
+        _clear_layout(self.aux_layout)
+        hdr = QLabel("KOMENDY")
+        hdr.setStyleSheet(f"color: {EPAM_ACCENT}; font-size: 10px; font-weight: 700; letter-spacing: 1px;")
+        self.aux_layout.addWidget(hdr)
+        lines = [
+            "+e <treść> [@termin] [!] — dodaj do EPAM (! = push na Android)",
+            "+p <treść> [@termin] [!] — dodaj do PRIV (aliasy: +, dodaj)",
+            "+d <treść> — dodaj notatkę rozwojową DEV",
+            "ok <nr> — przekreśl / cofnij ukończenie",
+            "przyp <nr> — włącz / wyłącz push na Androidzie",
+            "prio <nr1> <nr2> — zamień dwa zadania miejscami",
+            "up <nr> / down <nr> — przesuń w sekcji",
+            "termin <nr> <@termin|brak> — ustaw lub usuń termin",
+            "edytuj <nr> <treść> [@termin] [!] — edytuj zadanie",
+            "przenies <nr> <epam|priv> — przenieś między listami",
+            "usun <nr> — usuń zadanie",
+            "dev | log | lista | ustawienia | pomoc",
+            "szukaj <tekst> — filtruj Historię",
+            "przywroc <nr> — przywróć z Historii",
+        ]
+        for line in lines:
+            lbl = QLabel(line)
+            lbl.setWordWrap(True)
+            lbl.setStyleSheet(f"color: {TEXT_PRIMARY}; font-size: 11px;")
+            self.aux_layout.addWidget(lbl)
+        self.aux_layout.addStretch(1)
+
+    def _small_btn(self, text: str, slot: Any) -> QPushButton:
+        btn = QPushButton(text)
+        btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn.setStyleSheet(
+            f"""
+            QPushButton {{
+                background: #252b34;
+                color: {TEXT_MUTED};
+                border: 1px solid {BORDER_SUBTLE};
+                border-radius: 4px;
+                padding: 2px 6px;
+                font-size: 10px;
+            }}
+            QPushButton:hover {{ color: {TEXT_PRIMARY}; border-color: {EPAM_ACCENT}; }}
+            """
+        )
+        btn.clicked.connect(slot)
+        return btn
+
+    # Actions
+    def _on_command_submit(self) -> None:
+        raw = self.cmd_input.text()
+        self.cmd_input.clear()
+        parsed = parse_command(raw, today=today_in_tz(self._tz()))
+        act = parsed.action
+        args = parsed.args
+
+        if act == "empty":
+            return
+        if act == "error":
+            self._show_feedback(args["message"], error=True)
+            return
+        if act == "help":
+            self.show_help_view()
+            return
+        if act == "history":
+            self._history_filter = ""
+            self.show_history_view()
+            return
+        if act == "list":
+            self.show_list_view()
+            return
+        if act == "dev":
+            self.show_dev_view()
+            return
+        if act == "settings":
+            self.open_settings_dialog()
+            return
+        if act == "search":
+            self._history_filter = args["query"]
+            self.show_history_view()
+            return
+        if act == "add":
+            task = make_task(args["list"], args["text"], args["deadline"], remind=args["remind"])
+            insert_task_respecting_order(self.state["tasks"], task)
+            self._current_view = "list"
+            self._commit_mutation()
+            return
+        if act == "add_dev":
+            self.state["dev_notes"].append(make_dev_note(args["text"]))
+            self._current_view = "dev"
+            self._commit_mutation()
+            return
+        if act == "restore":
+            idx = args["index"]
+            if idx > len(self._history_tasks):
+                self._show_feedback("Brak takiego numeru w Historii", error=True)
+                return
+            self._restore_task_by_id(self._history_tasks[idx - 1]["id"])
+            return
+
+        if act in ("done", "toggle_remind", "deadline", "edit", "move_list", "delete", "move_rel"):
+            task = self._get_visible_task(args["index"])
+            if task is None:
+                return
+            now = utc_now_iso()
+            if act == "done":
+                task["done_at"] = None if task.get("done_at") else now
+                task["updated_at"] = now
+            elif act == "toggle_remind":
+                task["remind"] = not bool(task.get("remind"))
+                task["updated_at"] = now
+                self._show_feedback("Przypomnienie push: WŁ." if task["remind"] else "Przypomnienie push: WYŁ.")
+            elif act == "deadline":
+                task["deadline"] = args["deadline"]
+                task["updated_at"] = now
+            elif act == "edit":
+                task["text"] = args["text"]
+                if args["update_deadline"]:
+                    task["deadline"] = args["deadline"]
+                if args["update_remind"]:
+                    task["remind"] = args["remind"]
+                task["updated_at"] = now
+            elif act == "move_list":
+                task["list"] = args["list"]
+                task["order"] = None
+                task["updated_at"] = now
+            elif act == "delete":
+                task["deleted_at"] = now
+                task["updated_at"] = now
+            elif act == "move_rel":
+                if not move_task_relative(self.state["tasks"], task, args["delta"]):
+                    self._show_feedback("Nie można przesunąć dalej", error=True)
+                    return
+            self._commit_mutation()
+            return
+
+        if act == "swap":
+            t1 = self._get_visible_task(args["index1"])
+            t2 = self._get_visible_task(args["index2"])
+            if t1 is None or t2 is None:
+                return
+            if not is_task_visible_active(t1) or not is_task_visible_active(t2):
+                self._show_feedback("Można zamieniać tylko aktywne zadania", error=True)
+                return
+            swap_tasks(self.state["tasks"], t1, t2)
+            self._commit_mutation()
+
+    def _get_visible_task(self, idx: int) -> dict[str, Any] | None:
+        if 1 <= idx <= len(self._visible_tasks):
+            return self._visible_tasks[idx - 1]
+        self._show_feedback(f"Brak zadania nr {idx}", error=True)
+        return None
+
+    def _toggle_remind_by_id(self, tid: str) -> None:
+        for task in self.state["tasks"]:
+            if task["id"] == tid:
+                task["remind"] = not bool(task.get("remind"))
+                task["updated_at"] = utc_now_iso()
+                self._commit_mutation()
+                return
+
+    def _restore_task_by_id(self, tid: str) -> None:
+        for task in self.state["tasks"]:
+            if task["id"] == tid:
+                task["done_at"] = None
+                task["updated_at"] = utc_now_iso()
+                self._current_view = "list"
+                self._commit_mutation()
+                return
+
+    def _toggle_dev_done(self, nid: str) -> None:
+        for note in self.state["dev_notes"]:
+            if note["id"] == nid:
+                now = utc_now_iso()
+                note["done_at"] = None if note.get("done_at") else now
+                note["updated_at"] = now
+                self._commit_mutation()
+                return
+
+    def _delete_dev_note(self, nid: str) -> None:
+        for note in self.state["dev_notes"]:
+            if note["id"] == nid:
+                now = utc_now_iso()
+                note["deleted_at"] = now
+                note["updated_at"] = now
+                self._commit_mutation()
+                return
+
+    def _push_note_to_issue(self, note: dict[str, Any]) -> None:
+        if not self.config.github_token:
+            self._show_feedback("Ustaw GitHub PAT w Ustawieniach", error=True)
+            return
+        self._show_feedback("Tworzę GitHub Issue...")
+        title = capitalize_first(note["text"])[:80]
+        body = f"{note['text']}\n\n---\n_Wysłane z Task Organizer Desktop v{__version__}_"
+        self.worker.request_create_issue(note["id"], title, body)
+
+    def open_settings_dialog(self) -> None:
+        dlg = SettingsDialog(self.config, self.state.get("settings") or {}, self)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        token, gist_id, repo, screen_name, remind_hours, tz_name = dlg.values()
+        old_screen = self.config.screen_name
+        self.config.github_token = token
+        self.config.gist_id = gist_id
+        self.config.github_repo = repo
+        self.config.update_repo = repo
+        self.config.screen_name = screen_name
+        if old_screen != screen_name:
+            self.config.x = None
+            self.config.y = None
+        save_config(self.config)
+        self.worker.update_config(self.config)
+
+        st_set = self.state.setdefault("settings", {})
+        st_set["remind_hours"] = remind_hours
+        st_set["timezone"] = tz_name
+        st_set["settings_updated_at"] = utc_now_iso()
+        self.restore_position(initial=False)
+        self._commit_mutation()
+
+    def _toggle_autostart(self, checked: bool) -> None:
+        ok, msg = _set_autostart(checked)
+        self._show_feedback(msg, error=not ok)
+        if not ok and hasattr(self, "act_autostart"):
+            self.act_autostart.setChecked(_is_autostart_enabled())
+
+    def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
+        if reason in (
+            QSystemTrayIcon.ActivationReason.Trigger,
+            QSystemTrayIcon.ActivationReason.DoubleClick,
+        ):
+            self._toggle_tray_visibility()
+
+    def _toggle_tray_visibility(self) -> None:
+        if self._hidden_to_tray or not self.isVisible():
+            self._hidden_to_tray = False
+            self.show()
+            self.raise_()
+            self.activateWindow()
+            self.ensure_topmost()
+        else:
+            self.hide_to_tray()
+
+    def hide_to_tray(self) -> None:
+        self._hidden_to_tray = True
+        self.hide()
+
+    def closeEvent(self, event: QEvent) -> None:
+        if not self._quitting:
+            event.ignore()
+            self.hide_to_tray()
+
+    def force_quit(self) -> None:
+        """Stop timers, hide tray, stop HTTP thread cleanly (fallback terminate), exit process."""
+        if self._quitting:
+            return
+        self._quitting = True
+        for timer in (self._sync_timer, self._topmost_timer, self._screen_timer, self._midnight_timer):
+            timer.stop()
+        self.tray.hide()
+        self.worker.stop()
+        if not self.worker.wait(1200):
+            self.worker.terminate()
+            self.worker.wait(300)
+        app = QApplication.instance()
+        if app is not None:
+            app.quit()
+
+
+def main() -> int:
+    if not _acquire_single_instance_mutex():
+        return 0
+    app = QApplication(sys.argv)
+    app.setQuitOnLastWindowClosed(False)
+    win = TaskOrganizerWindow()
+    win.show()
+    win.ensure_topmost()
+    exit_code = app.exec()
+    os._exit(exit_code)
