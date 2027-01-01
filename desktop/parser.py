@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from datetime import date, timedelta
 from typing import Any
 
-from .models import iso_to_local_date, parse_iso_datetime, today_in_tz, utc_now_iso
+from .models import get_series_key, iso_to_local_date, parse_iso_datetime, today_in_tz, utc_now_iso
 
 _WEEKDAYS: dict[str, int] = {
     "pn": 0,
@@ -260,15 +260,15 @@ def parse_command(raw: str, today: date | None = None) -> ParsedCommand:
             },
         )
 
-    # Move between EPAM / PRIV
+    # Move between EPAM / PRIV / DEV
     if cmd in ("przenies", "przenieś", "mv"):
         mparts = rest.split()
         if len(mparts) != 2:
-            return ParsedCommand("error", {"message": "Użycie: przenies <nr> <epam|priv>"})
+            return ParsedCommand("error", {"message": "Użycie: przenies <nr> <epam|priv|dev>"})
         idx = _parse_index(mparts[0])
         target = mparts[1].upper()
-        if idx is None or target not in ("EPAM", "PRIV"):
-            return ParsedCommand("error", {"message": "Użycie: przenies <nr> <epam|priv>"})
+        if idx is None or target not in ("EPAM", "PRIV", "DEV"):
+            return ParsedCommand("error", {"message": "Użycie: przenies <nr> <epam|priv|dev>"})
         return ParsedCommand("move_list", {"index": idx, "list": target})
 
     # Delete
@@ -334,23 +334,40 @@ def partition_tasks(
     today: date | None = None,
     tz_name: str | None = None,
 ) -> dict[str, list[dict[str, Any]]]:
-    """Split tasks into EPAM/PRIV (active + done today) and History (done before today)."""
+    """Split tasks into EPAM/PRIV (active + done today) and History (done before today).
+
+    Guarantees at most one active instance per recurring `series_key` (earliest deadline).
+    """
     ref = today or today_in_tz(tz_name)
     result: dict[str, list[dict[str, Any]]] = {"EPAM": [], "PRIV": [], "HISTORY": []}
 
     active_by_list: dict[str, list[dict[str, Any]]] = {"EPAM": [], "PRIV": []}
     done_today_by_list: dict[str, list[dict[str, Any]]] = {"EPAM": [], "PRIV": []}
+    earliest_active_by_series: dict[str, dict[str, Any]] = {}
 
     for task in tasks:
         if task.get("deleted_at"):
             continue
         list_name = task.get("list") if task.get("list") in ("EPAM", "PRIV") else "PRIV"
         if not task.get("done_at"):
-            active_by_list[list_name].append(task)
+            skey = get_series_key(task)
+            if skey:
+                prev = earliest_active_by_series.get(skey)
+                if prev is None or (task.get("deadline") or "9999-99-99", task.get("id") or "") < (
+                    prev.get("deadline") or "9999-99-99",
+                    prev.get("id") or "",
+                ):
+                    earliest_active_by_series[skey] = task
+            else:
+                active_by_list[list_name].append(task)
         elif is_task_done_today(task, today=ref, tz_name=tz_name):
             done_today_by_list[list_name].append(task)
         else:
             result["HISTORY"].append(task)
+
+    for task in earliest_active_by_series.values():
+        list_name = task.get("list") if task.get("list") in ("EPAM", "PRIV") else "PRIV"
+        active_by_list[list_name].append(task)
 
     for ln in ("EPAM", "PRIV"):
         active_by_list[ln].sort(key=_active_sort_key)

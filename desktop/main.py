@@ -40,6 +40,7 @@ from .models import (
     DEFAULT_REMIND_HOURS,
     DEFAULT_TIMEZONE,
     empty_state,
+    ensure_recurring_series,
     make_dev_note,
     make_task,
     merge_states,
@@ -766,6 +767,9 @@ class TaskOrganizerWindow(QWidget):
         if seq != self._mutation_seq:
             return
         self.state = merge_states(self.state, remote_state) if self._mutation_seq > 0 else remote_state
+        if ensure_recurring_series(self.state):
+            self._commit_mutation()
+            return
         self._last_sync_label = datetime.now().strftime("%H:%M:%S")
         self._last_sync_status = "OK"
         self.render_current_view()
@@ -866,16 +870,20 @@ class TaskOrganizerWindow(QWidget):
 
         if self._current_view == "list":
             self.stack.setCurrentIndex(0)
+            self.cmd_input.setPlaceholderText("+e/@jutro/! | +p | +d | ok 1 | przyp 1 | pomoc")
             self._render_task_section(self.epam_layout, parts["EPAM"], "EPAM", 1)
             self._render_task_section(self.priv_layout, parts["PRIV"], "PRIV", len(parts["EPAM"]) + 1)
         elif self._current_view == "dev":
             self.stack.setCurrentIndex(1)
+            self.cmd_input.setPlaceholderText("Notatka DEV (lub + / +d / lista / pomoc)")
             self._render_dev_view()
         elif self._current_view == "history":
             self.stack.setCurrentIndex(1)
+            self.cmd_input.setPlaceholderText("szukaj <tekst> | przywroc <nr> | lista")
             self._render_history_view()
         else:
             self.stack.setCurrentIndex(1)
+            self.cmd_input.setPlaceholderText("lista | dev | log | ustawienia")
             self._render_help_view()
         self._update_footer()
 
@@ -923,14 +931,14 @@ class TaskOrganizerWindow(QWidget):
             row.setStyleSheet("QFrame { background: transparent; border-radius: 5px; }")
 
         hl = QHBoxLayout(row)
-        hl.setContentsMargins(5, 3, 4, 3)
+        hl.setContentsMargins(5, 4, 4, 4)
         hl.setSpacing(5)
 
         idx_lbl = QLabel(f"{num}")
         idx_lbl.setFixedWidth(18)
-        idx_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        idx_lbl.setStyleSheet(f"color: {DONE_COLOR if is_done else TEXT_MUTED}; font-size: 11px; border: none; background: transparent;")
-        hl.addWidget(idx_lbl)
+        idx_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignTop)
+        idx_lbl.setStyleSheet(f"color: {DONE_COLOR if is_done else TEXT_MUTED}; font-size: 11px; border: none; background: transparent; padding-top: 1px;")
+        hl.addWidget(idx_lbl, 0, Qt.AlignmentFlag.AlignTop)
 
         txt_lbl = QLabel(task["text"])
         txt_lbl.setWordWrap(True)
@@ -953,7 +961,7 @@ class TaskOrganizerWindow(QWidget):
             f"background: transparent; border: none; font-size: 11px; color: {BADGE_TODAY if task.get('remind') else '#484f58'};"
         )
         bell_btn.clicked.connect(lambda _=False, tid=task["id"]: self._toggle_remind_by_id(tid))
-        hl.addWidget(bell_btn)
+        hl.addWidget(bell_btn, 0, Qt.AlignmentFlag.AlignTop)
 
         if is_done:
             badge_text, badge_color = "✓", DONE_COLOR
@@ -969,9 +977,9 @@ class TaskOrganizerWindow(QWidget):
 
         badge = QLabel(badge_text)
         badge.setFixedWidth(BADGE_WIDTH)
-        badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        badge.setStyleSheet(f"color: {badge_color}; font-size: 10px; font-weight: 700; border: none; background: transparent;")
-        hl.addWidget(badge)
+        badge.setAlignment(Qt.AlignmentFlag.AlignCenter | Qt.AlignmentFlag.AlignTop)
+        badge.setStyleSheet(f"color: {badge_color}; font-size: 10px; font-weight: 700; border: none; background: transparent; padding-top: 2px;")
+        hl.addWidget(badge, 0, Qt.AlignmentFlag.AlignTop)
         return row
 
     def _render_dev_view(self) -> None:
@@ -1076,9 +1084,10 @@ class TaskOrganizerWindow(QWidget):
             "up <nr> / down <nr> — przesuń w sekcji",
             "termin <nr> <@termin|brak> — ustaw lub usuń termin",
             "edytuj <nr> <treść> [@termin] [!] — edytuj zadanie",
-            "przenies <nr> <epam|priv> — przenieś między listami",
+            "przenies <nr> <epam|priv|dev> — przenieś między listami / do DEV",
             "usun <nr> — usuń zadanie",
             "dev | log | lista | ustawienia | pomoc",
+            "W zakładce DEV: sam tekst lub + <treść> dodaje notatkę DEV",
             "szukaj <tekst> — filtruj Historię",
             "przywroc <nr> — przywróć z Historii",
         ]
@@ -1112,9 +1121,27 @@ class TaskOrganizerWindow(QWidget):
     def _on_command_submit(self) -> None:
         raw = self.cmd_input.text()
         self.cmd_input.clear()
-        parsed = parse_command(raw, today=today_in_tz(self._tz()))
+        stripped = raw.strip()
+        if not stripped:
+            return
+        parsed = parse_command(stripped, today=today_in_tz(self._tz()))
         act = parsed.action
         args = parsed.args
+
+        # When inside DEV view, plain text and `+` / `dodaj` should create DEV notes (never PRIV tasks).
+        if self._current_view == "dev":
+            first_token = stripped.split(maxsplit=1)[0].lower()
+            if act == "add" and first_token in ("+", "dodaj"):
+                rest = stripped.split(maxsplit=1)[1].strip() if " " in stripped else ""
+                body = capitalize_first(rest)
+                if body:
+                    self.state["dev_notes"].append(make_dev_note(body))
+                    self._commit_mutation()
+                return
+            if act == "error" and str(args.get("message", "")).startswith("Nieznana komenda:"):
+                self.state["dev_notes"].append(make_dev_note(capitalize_first(stripped)))
+                self._commit_mutation()
+                return
 
         if act == "empty":
             return
@@ -1168,6 +1195,8 @@ class TaskOrganizerWindow(QWidget):
             if act == "done":
                 task["done_at"] = None if task.get("done_at") else now
                 task["updated_at"] = now
+                if task["done_at"]:
+                    ensure_recurring_series(self.state)
             elif act == "toggle_remind":
                 task["remind"] = not bool(task.get("remind"))
                 task["updated_at"] = now
@@ -1183,9 +1212,16 @@ class TaskOrganizerWindow(QWidget):
                     task["remind"] = args["remind"]
                 task["updated_at"] = now
             elif act == "move_list":
-                task["list"] = args["list"]
-                task["order"] = None
-                task["updated_at"] = now
+                if args["list"] == "DEV":
+                    task["deleted_at"] = now
+                    task["updated_at"] = now
+                    self.state["dev_notes"].append(make_dev_note(task["text"]))
+                    self._current_view = "dev"
+                    self._show_feedback("Przeniesiono zadanie do zakładki DEV")
+                else:
+                    task["list"] = args["list"]
+                    task["order"] = None
+                    task["updated_at"] = now
             elif act == "delete":
                 task["deleted_at"] = now
                 task["updated_at"] = now

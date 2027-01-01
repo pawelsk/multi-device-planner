@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import calendar
 import copy
 import re
 import uuid
@@ -15,6 +16,48 @@ DEFAULT_REMIND_HOURS = ["09:05", "18:05"]
 VALID_LISTS = ("EPAM", "PRIV")
 TOMBSTONE_RETENTION_DAYS = 30
 SENT_SLOT_RETENTION_DAYS = 14
+SEED_TIMESTAMP = "2027-01-01T00:00:00Z"
+
+# Recurring monthly bank transfers requested via DEV note (active through end of 2027).
+DEFAULT_RECURRING_SERIES: tuple[dict[str, Any], ...] = (
+    {
+        "series_key": "przelew-bnp",
+        "list": "PRIV",
+        "text": "Przelew BNP",
+        "kind": "monthly_last_day",
+        "start_date": "2026-12-31",
+        "end_date": "2027-12-31",
+        "remind": True,
+    },
+    {
+        "series_key": "przelew-ing",
+        "list": "PRIV",
+        "text": "Przelew ING",
+        "kind": "monthly_last_day",
+        "start_date": "2026-12-31",
+        "end_date": "2027-12-31",
+        "remind": True,
+    },
+    {
+        "series_key": "przelew-ula",
+        "list": "PRIV",
+        "text": "Przelew ULA",
+        "kind": "monthly_last_day",
+        "start_date": "2026-12-31",
+        "end_date": "2027-12-31",
+        "remind": True,
+    },
+    {
+        "series_key": "przelew-eon",
+        "list": "PRIV",
+        "text": "Przelew EON",
+        "kind": "monthly_day",
+        "day": 10,
+        "start_date": "2027-01-10",
+        "end_date": "2027-12-10",
+        "remind": True,
+    },
+)
 
 _TIME_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -104,6 +147,29 @@ def normalize_deadline(value: Any) -> str | None:
     return raw
 
 
+def normalize_recurrence(raw: Any) -> dict[str, Any] | None:
+    """Normalize optional recurrence metadata for single-active-instance recurring tasks."""
+    if not isinstance(raw, dict):
+        return None
+    series_key = str(raw.get("series_key") or "").strip()
+    kind = str(raw.get("kind") or "").strip()
+    end_date = normalize_deadline(raw.get("end_date"))
+    if not series_key or kind not in ("monthly_last_day", "monthly_day"):
+        return None
+    out: dict[str, Any] = {
+        "series_key": series_key,
+        "kind": kind,
+        "end_date": end_date,
+    }
+    if kind == "monthly_day":
+        try:
+            day_val = max(1, min(31, int(raw.get("day", 1))))
+        except (TypeError, ValueError):
+            return None
+        out["day"] = day_val
+    return out
+
+
 def normalize_task(raw: Any) -> dict[str, Any] | None:
     """Normalize a single task item (supports v2.2 dicts and plain strings)."""
     now = utc_now_iso()
@@ -146,7 +212,7 @@ def normalize_task(raw: Any) -> dict[str, Any] | None:
     done_at = str(raw["done_at"]).strip() if raw.get("done_at") else None
     deleted_at = str(raw["deleted_at"]).strip() if raw.get("deleted_at") else None
 
-    return {
+    task: dict[str, Any] = {
         "id": str(raw.get("id") or uuid.uuid4()),
         "list": list_name,
         "text": text,
@@ -158,6 +224,10 @@ def normalize_task(raw: Any) -> dict[str, Any] | None:
         "deleted_at": deleted_at,
         "order": order_val,
     }
+    rec = normalize_recurrence(raw.get("recurrence"))
+    if rec is not None:
+        task["recurrence"] = rec
+    return task
 
 
 def normalize_dev_note(raw: Any) -> dict[str, Any] | None:
@@ -421,3 +491,129 @@ def make_dev_note(text: str) -> dict[str, Any]:
         "issue_number": None,
         "issue_url": None,
     }
+
+
+def get_series_key(task: dict[str, Any]) -> str | None:
+    """Return recurrence series_key for a recurring task, or None."""
+    rec = task.get("recurrence")
+    if isinstance(rec, dict):
+        key = str(rec.get("series_key") or "").strip()
+        return key or None
+    return None
+
+
+def next_recurrence_date(deadline_str: str, recurrence: dict[str, Any]) -> str | None:
+    """Compute next monthly deadline respecting end_date (handles Feb 28 / month lengths)."""
+    dl_norm = normalize_deadline(deadline_str)
+    rec = normalize_recurrence(recurrence)
+    if not dl_norm or rec is None:
+        return None
+    cur = date.fromisoformat(dl_norm)
+    year = cur.year + (1 if cur.month == 12 else 0)
+    month = 1 if cur.month == 12 else cur.month + 1
+    last_day = calendar.monthrange(year, month)[1]
+    if rec["kind"] == "monthly_last_day":
+        target_day = last_day
+    else:
+        target_day = min(int(rec["day"]), last_day)
+    nxt = date(year, month, target_day).isoformat()
+    end_date = rec.get("end_date")
+    if end_date and nxt > end_date:
+        return None
+    return nxt
+
+
+def ensure_recurring_series(
+    state: dict[str, Any],
+    series_defs: tuple[dict[str, Any], ...] = DEFAULT_RECURRING_SERIES,
+) -> bool:
+    """Ensure every recurring series has at most one active instance, spawning next only after done.
+
+    Uses deterministic IDs (recurring-<series_key>-<deadline>) and a fixed seed timestamp
+    so PC, laptop, and phone never create duplicates when syncing concurrently.
+    Returns True if state['tasks'] was modified.
+    """
+    tasks = state.setdefault("tasks", [])
+    existing_ids = {str(t.get("id")) for t in tasks if t.get("id")}
+    changed = False
+
+    def _build_instance(spec: dict[str, Any], deadline_str: str, is_initial: bool) -> dict[str, Any]:
+        rec: dict[str, Any] = {
+            "series_key": spec["series_key"],
+            "kind": spec["kind"],
+            "end_date": spec.get("end_date"),
+        }
+        if spec["kind"] == "monthly_day":
+            rec["day"] = int(spec["day"])
+        ts = SEED_TIMESTAMP if is_initial else utc_now_iso()
+        return {
+            "id": f"recurring-{spec['series_key']}-{deadline_str}",
+            "list": spec.get("list", "PRIV"),
+            "text": spec["text"],
+            "deadline": deadline_str,
+            "remind": bool(spec.get("remind", True)),
+            "created_at": ts,
+            "updated_at": ts,
+            "done_at": None,
+            "deleted_at": None,
+            "order": None,
+            "recurrence": rec,
+        }
+
+    # Check both built-in default series and any custom recurring series present in tasks.
+    known_keys: set[str] = set()
+    for spec in series_defs:
+        key = spec["series_key"]
+        known_keys.add(key)
+        series_tasks = [t for t in tasks if get_series_key(t) == key]
+        if not series_tasks:
+            start_dl = spec["start_date"]
+            new_id = f"recurring-{key}-{start_dl}"
+            if new_id not in existing_ids:
+                tasks.append(_build_instance(spec, start_dl, is_initial=True))
+                existing_ids.add(new_id)
+                changed = True
+            continue
+        if any(not t.get("deleted_at") and not t.get("done_at") for t in series_tasks):
+            continue
+        # No active instance: inspect the latest instance by deadline.
+        latest = max(series_tasks, key=lambda t: (t.get("deadline") or "", t.get("created_at") or ""))
+        if latest.get("deleted_at"):
+            continue
+        if latest.get("done_at") and latest.get("deadline"):
+            nxt = next_recurrence_date(latest["deadline"], latest["recurrence"])
+            if nxt is not None:
+                new_id = f"recurring-{key}-{nxt}"
+                if new_id not in existing_ids:
+                    tasks.append(_build_instance(spec, nxt, is_initial=False))
+                    existing_ids.add(new_id)
+                    changed = True
+
+    # Also advance any user-defined recurring series not listed in DEFAULT_RECURRING_SERIES.
+    custom_keys = {k for t in tasks if (k := get_series_key(t)) and k not in known_keys}
+    for key in sorted(custom_keys):
+        series_tasks = [t for t in tasks if get_series_key(t) == key]
+        if any(not t.get("deleted_at") and not t.get("done_at") for t in series_tasks):
+            continue
+        latest = max(series_tasks, key=lambda t: (t.get("deadline") or "", t.get("created_at") or ""))
+        if latest.get("deleted_at") or not latest.get("done_at") or not latest.get("deadline"):
+            continue
+        rec = latest["recurrence"]
+        nxt = next_recurrence_date(latest["deadline"], rec)
+        if nxt is not None:
+            new_id = f"recurring-{key}-{nxt}"
+            if new_id not in existing_ids:
+                spec = {
+                    "series_key": key,
+                    "list": latest.get("list", "PRIV"),
+                    "text": latest["text"],
+                    "kind": rec["kind"],
+                    "end_date": rec.get("end_date"),
+                    "day": rec.get("day", 1),
+                    "remind": latest.get("remind", True),
+                }
+                tasks.append(_build_instance(spec, nxt, is_initial=False))
+                existing_ids.add(new_id)
+                changed = True
+
+    return changed

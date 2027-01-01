@@ -66,3 +66,31 @@ test("partitionTasks respects Warsaw midnight rollover", () => {
   assert.equal(jan3.PRIV.length, 0);
   assert.equal(jan3.HISTORY.length, 1);
 });
+
+test("ensureRecurringSeries seeds 2027 transfers, advances on done, and shows only one active per series", () => {
+  const st = Core.emptyState();
+  assert.equal(Core.ensureRecurringSeries(st), true);
+  assert.equal(st.tasks.length, 4);
+  assert.equal(Core.ensureRecurringSeries(st), false);
+
+  const bnp = st.tasks.find((t) => t.recurrence.series_key === "przelew-bnp");
+  const eon = st.tasks.find((t) => t.recurrence.series_key === "przelew-eon");
+  assert.equal(bnp.deadline, "2026-12-31");
+  assert.equal(eon.deadline, "2027-01-10");
+
+  // Completing Dec 2026 BNP spawns Jan 31, 2027; completing Jan spawns Feb 28, 2027.
+  bnp.done_at = "2027-01-01T15:00:00Z";
+  assert.equal(Core.ensureRecurringSeries(st), true);
+  const janBnp = st.tasks.find((t) => t.id === "recurring-przelew-bnp-2027-01-31");
+  assert.ok(janBnp);
+  janBnp.done_at = "2027-01-31T15:00:00Z";
+  assert.equal(Core.ensureRecurringSeries(st), true);
+  assert.ok(st.tasks.find((t) => t.id === "recurring-przelew-bnp-2027-02-28"));
+
+  // Duplicate active tasks in same series collapse to earliest deadline on display.
+  st.tasks.push({ ...janBnp, id: "dup-later", deadline: "2027-03-31", done_at: null });
+  const parts = Core.partitionTasks(st.tasks, "2027-02-01", "Europe/Warsaw");
+  const activeBnp = parts.PRIV.filter((t) => t.text === "Przelew BNP" && !t.done_at);
+  assert.equal(activeBnp.length, 1);
+  assert.equal(activeBnp[0].deadline, "2027-02-28");
+});

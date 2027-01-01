@@ -11,6 +11,14 @@
   const VALID_LISTS = ["EPAM", "PRIV"];
   const TOMBSTONE_RETENTION_DAYS = 30;
   const SENT_SLOT_RETENTION_DAYS = 14;
+  const SEED_TIMESTAMP = "2027-01-01T00:00:00Z";
+
+  const DEFAULT_RECURRING_SERIES = [
+    { series_key: "przelew-bnp", list: "PRIV", text: "Przelew BNP", kind: "monthly_last_day", start_date: "2026-12-31", end_date: "2027-12-31", remind: true },
+    { series_key: "przelew-ing", list: "PRIV", text: "Przelew ING", kind: "monthly_last_day", start_date: "2026-12-31", end_date: "2027-12-31", remind: true },
+    { series_key: "przelew-ula", list: "PRIV", text: "Przelew ULA", kind: "monthly_last_day", start_date: "2026-12-31", end_date: "2027-12-31", remind: true },
+    { series_key: "przelew-eon", list: "PRIV", text: "Przelew EON", kind: "monthly_day", day: 10, start_date: "2027-01-10", end_date: "2027-12-10", remind: true }
+  ];
 
   const WEEKDAYS = {
     pn: 1, pon: 1,
@@ -271,6 +279,21 @@
     return { action: "add_default", args: { text: body, deadline: ex.deadline, remind: ex.remind } };
   }
 
+  function normalizeRecurrence(raw) {
+    if (!raw || typeof raw !== "object") return null;
+    const seriesKey = String(raw.series_key || "").trim();
+    const kind = String(raw.kind || "").trim();
+    const endDate = normalizeDeadline(raw.end_date);
+    if (!seriesKey || !["monthly_last_day", "monthly_day"].includes(kind)) return null;
+    const out = { series_key: seriesKey, kind, end_date: endDate };
+    if (kind === "monthly_day") {
+      const dayVal = Math.trunc(Number(raw.day));
+      if (Number.isNaN(dayVal) || dayVal < 1) return null;
+      out.day = Math.max(1, Math.min(31, dayVal));
+    }
+    return out;
+  }
+
   function normalizeTask(raw) {
     const now = utcNowIso();
     if (typeof raw === "string") {
@@ -287,7 +310,7 @@
       : Math.trunc(Number(raw.order));
     const createdAt = String(raw.created_at || now).trim() || now;
     const updatedAt = String(raw.updated_at || raw.done_at || createdAt).trim() || createdAt;
-    return {
+    const task = {
       id: String(raw.id || uuid()),
       list: ln,
       text,
@@ -299,6 +322,9 @@
       deleted_at: raw.deleted_at ? String(raw.deleted_at).trim() : null,
       order
     };
+    const rec = normalizeRecurrence(raw.recurrence);
+    if (rec) task.recurrence = rec;
+    return task;
   }
 
   function normalizeDevNote(raw) {
@@ -486,21 +512,155 @@
     return (a.id || "").localeCompare(b.id || "");
   }
 
+  function getSeriesKey(task) {
+    if (task && task.recurrence && typeof task.recurrence === "object") {
+      const key = String(task.recurrence.series_key || "").trim();
+      return key || null;
+    }
+    return null;
+  }
+
+  function nextRecurrenceDate(deadlineStr, recurrence) {
+    const dlNorm = normalizeDeadline(deadlineStr);
+    const rec = normalizeRecurrence(recurrence);
+    if (!dlNorm || !rec) return null;
+    const [y, m] = dlNorm.split("-").map(Number);
+    const nextYear = m === 12 ? y + 1 : y;
+    const nextMonth = m === 12 ? 1 : m + 1;
+    const lastDay = new Date(Date.UTC(nextYear, nextMonth, 0)).getUTCDate();
+    const targetDay = rec.kind === "monthly_last_day" ? lastDay : Math.min(rec.day, lastDay);
+    const nxt = `${nextYear}-${pad2(nextMonth)}-${pad2(targetDay)}`;
+    if (rec.end_date && nxt > rec.end_date) return null;
+    return nxt;
+  }
+
+  function ensureRecurringSeries(state, seriesDefs) {
+    const defs = Array.isArray(seriesDefs) ? seriesDefs : DEFAULT_RECURRING_SERIES;
+    if (!Array.isArray(state.tasks)) state.tasks = [];
+    const tasks = state.tasks;
+    const existingIds = new Set(tasks.map((t) => String(t.id || "")).filter(Boolean));
+    let changed = false;
+
+    function buildInstance(spec, deadlineStr, isInitial) {
+      const rec = {
+        series_key: spec.series_key,
+        kind: spec.kind,
+        end_date: spec.end_date || null
+      };
+      if (spec.kind === "monthly_day") rec.day = Number(spec.day);
+      const ts = isInitial ? SEED_TIMESTAMP : utcNowIso();
+      return {
+        id: `recurring-${spec.series_key}-${deadlineStr}`,
+        list: spec.list === "EPAM" ? "EPAM" : "PRIV",
+        text: spec.text,
+        deadline: deadlineStr,
+        remind: Boolean(spec.remind !== false),
+        created_at: ts,
+        updated_at: ts,
+        done_at: null,
+        deleted_at: null,
+        order: null,
+        recurrence: rec
+      };
+    }
+
+    const knownKeys = new Set();
+    for (const spec of defs) {
+      const key = spec.series_key;
+      knownKeys.add(key);
+      const seriesTasks = tasks.filter((t) => getSeriesKey(t) === key);
+      if (!seriesTasks.length) {
+        const newId = `recurring-${key}-${spec.start_date}`;
+        if (!existingIds.has(newId)) {
+          tasks.push(buildInstance(spec, spec.start_date, true));
+          existingIds.add(newId);
+          changed = true;
+        }
+        continue;
+      }
+      if (seriesTasks.some((t) => !t.deleted_at && !t.done_at)) continue;
+      seriesTasks.sort((a, b) => {
+        const cmpDl = (b.deadline || "").localeCompare(a.deadline || "");
+        return cmpDl !== 0 ? cmpDl : (b.created_at || "").localeCompare(a.created_at || "");
+      });
+      const latest = seriesTasks[0];
+      if (latest.deleted_at || !latest.done_at || !latest.deadline) continue;
+      const nxt = nextRecurrenceDate(latest.deadline, latest.recurrence);
+      if (nxt) {
+        const newId = `recurring-${key}-${nxt}`;
+        if (!existingIds.has(newId)) {
+          tasks.push(buildInstance(spec, nxt, false));
+          existingIds.add(newId);
+          changed = true;
+        }
+      }
+    }
+
+    // Advance custom recurring series not present in DEFAULT_RECURRING_SERIES.
+    const customKeys = new Set();
+    for (const t of tasks) {
+      const sk = getSeriesKey(t);
+      if (sk && !knownKeys.has(sk)) customKeys.add(sk);
+    }
+    for (const key of Array.from(customKeys).sort()) {
+      const seriesTasks = tasks.filter((t) => getSeriesKey(t) === key);
+      if (seriesTasks.some((t) => !t.deleted_at && !t.done_at)) continue;
+      seriesTasks.sort((a, b) => {
+        const cmpDl = (b.deadline || "").localeCompare(a.deadline || "");
+        return cmpDl !== 0 ? cmpDl : (b.created_at || "").localeCompare(a.created_at || "");
+      });
+      const latest = seriesTasks[0];
+      if (latest.deleted_at || !latest.done_at || !latest.deadline) continue;
+      const rec = latest.recurrence;
+      const nxt = nextRecurrenceDate(latest.deadline, rec);
+      if (nxt) {
+        const newId = `recurring-${key}-${nxt}`;
+        if (!existingIds.has(newId)) {
+          tasks.push(buildInstance({
+            series_key: key,
+            list: latest.list,
+            text: latest.text,
+            kind: rec.kind,
+            end_date: rec.end_date,
+            day: rec.day || 1,
+            remind: latest.remind
+          }, nxt, false));
+          existingIds.add(newId);
+          changed = true;
+        }
+      }
+    }
+    return changed;
+  }
+
   function partitionTasks(tasks, todayStr, tzName) {
     const ref = todayStr || todayDateStr(tzName);
     const active = { EPAM: [], PRIV: [] };
     const doneToday = { EPAM: [], PRIV: [] };
+    const earliestBySeries = new Map();
     const history = [];
     for (const task of tasks || []) {
       if (task.deleted_at) continue;
       const ln = task.list === "EPAM" ? "EPAM" : "PRIV";
       if (!task.done_at) {
-        active[ln].push(task);
+        const skey = getSeriesKey(task);
+        if (skey) {
+          const prev = earliestBySeries.get(skey);
+          const curKey = (task.deadline || "9999-99-99") + "|" + (task.id || "");
+          const prevKey = prev ? ((prev.deadline || "9999-99-99") + "|" + (prev.id || "")) : "";
+          if (!prev || curKey < prevKey) earliestBySeries.set(skey, task);
+        } else {
+          active[ln].push(task);
+        }
       } else if (isoToLocalDateStr(task.done_at, tzName) === ref) {
         doneToday[ln].push(task);
       } else {
         history.push(task);
       }
+    }
+    for (const task of earliestBySeries.values()) {
+      const ln = task.list === "EPAM" ? "EPAM" : "PRIV";
+      active[ln].push(task);
     }
     for (const ln of VALID_LISTS) {
       active[ln].sort(activeSortCompare);
@@ -598,6 +758,7 @@
     SCHEMA_VERSION,
     DEFAULT_TIMEZONE,
     DEFAULT_REMIND_HOURS,
+    DEFAULT_RECURRING_SERIES,
     utcNowIso,
     todayDateStr,
     isoToLocalDateStr,
@@ -605,6 +766,10 @@
     capitalizeFirst,
     normalizeRemindHours,
     normalizeDeadline,
+    normalizeRecurrence,
+    getSeriesKey,
+    nextRecurrenceDate,
+    ensureRecurringSeries,
     parseDeadlineToken,
     extractDeadlineAndRemind,
     formatDeadlineBadge,

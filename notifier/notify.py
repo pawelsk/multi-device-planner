@@ -19,6 +19,8 @@ if str(ROOT) not in sys.path:
 from desktop.models import (  # noqa: E402
     DEFAULT_REMIND_HOURS,
     DEFAULT_TIMEZONE,
+    ensure_recurring_series,
+    get_series_key,
     get_zoneinfo,
     merge_states,
     normalize_remind_hours,
@@ -58,11 +60,31 @@ def find_due_slot(
 
 
 def select_reminder_tasks(state: dict[str, Any], today_str: str) -> list[dict[str, Any]]:
-    """Return active tasks flagged with remind=True that are overdue, due today, or undated."""
+    """Return active tasks flagged with remind=True that are overdue, due today, or undated.
+
+    Ensures at most one active task per recurring `series_key` (earliest deadline).
+    """
     selected: list[dict[str, Any]] = []
+    earliest_by_series: dict[str, dict[str, Any]] = {}
     for task in state.get("tasks") or []:
         if task.get("deleted_at") or task.get("done_at"):
             continue
+        skey = get_series_key(task)
+        if skey:
+            prev = earliest_by_series.get(skey)
+            if prev is None or (task.get("deadline") or "9999-99-99", task.get("id") or "") < (
+                prev.get("deadline") or "9999-99-99",
+                prev.get("id") or "",
+            ):
+                earliest_by_series[skey] = task
+            continue
+        if not task.get("remind"):
+            continue
+        dl = task.get("deadline")
+        if dl is None or dl <= today_str:
+            selected.append(task)
+
+    for task in earliest_by_series.values():
         if not task.get("remind"):
             continue
         dl = task.get("deadline")
@@ -171,6 +193,7 @@ def run_once(
     now_dt = now_utc or datetime.now(timezone.utc)
     client = GistClient(gist_token, gist_id)
     state = client.fetch_state()
+    seeded_or_advanced = ensure_recurring_series(state)
     settings = state.get("settings") or {}
     tz_name = str(settings.get("timezone") or DEFAULT_TIMEZONE)
     remind_hours = settings.get("remind_hours") or list(DEFAULT_REMIND_HOURS)
@@ -179,12 +202,18 @@ def run_once(
 
     due = find_due_slot(now_dt, tz_name, remind_hours, last_sent)
     if due is None and not force_send:
-        return {"sent": False, "reason": "outside_window_or_already_sent"}
+        if seeded_or_advanced:
+            fresh_remote = client.fetch_state()
+            client.push_state(merge_states(state, fresh_remote, now_utc=now_dt))
+        return {"sent": False, "reason": "outside_window_or_already_sent", "seeded": seeded_or_advanced}
 
     slot_key, hhmm = due if due is not None else (f"{today_str}@test", now_dt.astimezone(get_zoneinfo(tz_name)).strftime("%H:%M"))
     tasks = select_reminder_tasks(state, today_str)
     if not tasks and not force_send:
-        return {"sent": False, "reason": "no_flagged_tasks", "slot": slot_key}
+        if seeded_or_advanced:
+            fresh_remote = client.fetch_state()
+            client.push_state(merge_states(state, fresh_remote, now_utc=now_dt))
+        return {"sent": False, "reason": "no_flagged_tasks", "slot": slot_key, "seeded": seeded_or_advanced}
 
     payload = build_ntfy_payload(
         topic=ntfy_topic,
@@ -196,17 +225,18 @@ def run_once(
     )
     publish_ntfy(ntfy_server, payload)
 
-    if due is not None:
+    if due is not None or seeded_or_advanced:
         fresh_remote = client.fetch_state()
         local_patch = dict(state)
         local_patch["settings"] = dict(state.get("settings") or {})
-        updated_slots = dict(local_patch["settings"].get("last_sent_slots") or {})
-        updated_slots[slot_key] = utc_now_iso()
-        local_patch["settings"]["last_sent_slots"] = updated_slots
+        if due is not None:
+            updated_slots = dict(local_patch["settings"].get("last_sent_slots") or {})
+            updated_slots[slot_key] = utc_now_iso()
+            local_patch["settings"]["last_sent_slots"] = updated_slots
         merged = merge_states(local_patch, fresh_remote, now_utc=now_dt)
         client.push_state(merged)
 
-    return {"sent": True, "slot": slot_key, "count": len(tasks)}
+    return {"sent": True, "slot": slot_key, "count": len(tasks), "seeded": seeded_or_advanced}
 
 
 def main() -> int:

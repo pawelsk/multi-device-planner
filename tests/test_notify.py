@@ -78,8 +78,8 @@ class TestNotifier(unittest.TestCase):
         }
         evening_utc = datetime(2027, 1, 2, 17, 5, tzinfo=timezone.utc)
         with patch("notifier.notify.GistClient.fetch_state", return_value=state_empty), patch(
-            "notifier.notify.publish_ntfy"
-        ) as mock_pub:
+            "notifier.notify.ensure_recurring_series", return_value=False
+        ), patch("notifier.notify.publish_ntfy") as mock_pub:
             res = run_once("tok", "gist", "topic", now_utc=evening_utc)
             self.assertFalse(res["sent"])
             mock_pub.assert_not_called()
@@ -89,8 +89,10 @@ class TestNotifier(unittest.TestCase):
             "tasks": [make_task("EPAM", "Ustawić spotkanie", "2027-01-02", remind=True)],
         }
         with patch("notifier.notify.GistClient.fetch_state", return_value=state_with_task), patch(
-            "notifier.notify.GistClient.push_state"
-        ) as mock_push, patch("notifier.notify.publish_ntfy") as mock_pub:
+            "notifier.notify.ensure_recurring_series", return_value=False
+        ), patch("notifier.notify.GistClient.push_state") as mock_push, patch(
+            "notifier.notify.publish_ntfy"
+        ) as mock_pub:
             res = run_once("tok", "gist", "topic", now_utc=evening_utc)
             self.assertTrue(res["sent"])
             self.assertEqual(res["count"], 1)

@@ -341,7 +341,8 @@
     try {
       const remote = await fetchRemoteState();
       const merged = Core.mergeStates(state, remote);
-      state = pushLocal ? await pushStateToGist(merged) : merged;
+      const seededOrAdvanced = Core.ensureRecurringSeries(merged);
+      state = (pushLocal || seededOrAdvanced) ? await pushStateToGist(merged) : merged;
       persistLocalState();
       const t = new Date();
       setSyncIndicator("ok", `${String(t.getHours()).padStart(2, "0")}:${String(t.getMinutes()).padStart(2, "0")}`);
@@ -473,7 +474,10 @@
       const raw = $("composerInput").value;
       if (!raw.trim()) return;
       if (currentView === "dev") {
-        state.dev_notes.push(Core.makeDevNote(Core.capitalizeFirst(raw)));
+        const cleaned = raw.trim().replace(/^(?:\+d|\+|dodaj)\s+/i, "");
+        if (cleaned) {
+          state.dev_notes.push(Core.makeDevNote(Core.capitalizeFirst(cleaned)));
+        }
         $("composerInput").value = "";
         commitChange();
         return;
@@ -522,6 +526,7 @@
       const now = Core.utcNowIso();
       if (parsed.action === "done") {
         target.done_at = target.done_at ? null : now;
+        if (target.done_at) Core.ensureRecurringSeries(state);
       } else if (parsed.action === "toggle_remind") {
         target.remind = !target.remind;
         showToast(target.remind ? "Push włączony" : "Push wyłączony");
@@ -547,6 +552,7 @@
         const now = Core.utcNowIso();
         task.done_at = task.done_at ? null : now;
         task.updated_at = now;
+        if (task.done_at) Core.ensureRecurringSeries(state);
         commitChange();
       } else if (act === "toggle-remind") {
         task.remind = !task.remind;
@@ -603,6 +609,18 @@
     $("btnEditCancel").addEventListener("click", closeEditSheet);
     $("editOverlay").addEventListener("click", (e) => { if (e.target === $("editOverlay")) closeEditSheet(); });
     $("btnClearDeadline").addEventListener("click", () => { $("editDeadline").value = ""; });
+    $("btnMoveToDev").addEventListener("click", () => {
+      const task = state.tasks.find((t) => t.id === editingTaskId);
+      if (!task) return;
+      const now = Core.utcNowIso();
+      task.deleted_at = now;
+      task.updated_at = now;
+      state.dev_notes.push(Core.makeDevNote(task.text));
+      closeEditSheet();
+      currentView = "dev";
+      showToast("Przeniesiono do DEV");
+      commitChange();
+    });
     $("btnMoveUp").addEventListener("click", () => {
       if (editingTaskId && Core.moveTaskRelative(state.tasks, editingTaskId, -1)) commitChange();
     });
@@ -648,9 +666,11 @@
       render();
     });
     $("btnSettingsSave").addEventListener("click", () => {
+      const rawGist = $("cfgGistId").value.trim().replace(/\/+$/, "");
+      const gistId = rawGist.includes("/") ? rawGist.split("/").pop() : rawGist;
       const nextCfg = {
         token: $("cfgToken").value.trim(),
-        gistId: $("cfgGistId").value.trim(),
+        gistId,
         repo: $("cfgRepo").value.trim() || DEFAULT_REPO
       };
       const prevConfigured = isConfigured();

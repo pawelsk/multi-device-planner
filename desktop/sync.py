@@ -181,7 +181,8 @@ class GistClient:
 
     def __init__(self, token: str, gist_id: str, filename: str = GIST_FILENAME, timeout: int = REQUEST_TIMEOUT):
         self.token = token.strip()
-        self.gist_id = gist_id.strip()
+        raw_id = gist_id.strip().rstrip("/")
+        self.gist_id = raw_id.split("/")[-1] if "/" in raw_id else raw_id
         self.filename = filename
         self.timeout = timeout
 
