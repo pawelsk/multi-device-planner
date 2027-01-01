@@ -135,6 +135,34 @@ def format_deadline_badge(deadline_str: str | None, today: date | None = None) -
     return dl.strftime("%d.%m"), "future"
 
 
+_INDEX_FIRST_COMMANDS = {
+    "ok",
+    "done",
+    "zrobione",
+    "przyp",
+    "remind",
+    "bell",
+    "dzwonek",
+    "up",
+    "gora",
+    "góra",
+    "down",
+    "dol",
+    "dół",
+    "termin",
+    "edytuj",
+    "przenies",
+    "przenieś",
+    "mv",
+    "usun",
+    "usuń",
+    "del",
+    "przywroc",
+    "przywróć",
+    "restore",
+}
+
+
 def parse_command(raw: str, today: date | None = None) -> ParsedCommand:
     """Parse case-insensitive command bar input into a structured ParsedCommand."""
     text = raw.strip()
@@ -155,9 +183,15 @@ def parse_command(raw: str, today: date | None = None) -> ParsedCommand:
     if lower in ("ustawienia", "settings", "config"):
         return ParsedCommand("settings", {})
 
-    parts = text.split(maxsplit=1)
-    cmd = parts[0].lower()
-    rest = parts[1].strip() if len(parts) > 1 else ""
+    tokens = text.split(maxsplit=2)
+    # Commutativity (Issue #2): allow `<nr> <cmd> [args...]` as an alias for `<cmd> <nr> [args...]`.
+    if len(tokens) >= 2 and tokens[0].isdigit() and tokens[1].lower() in _INDEX_FIRST_COMMANDS:
+        cmd = tokens[1].lower()
+        rest = f"{tokens[0]} {tokens[2]}".strip() if len(tokens) == 3 else tokens[0]
+    else:
+        parts = text.split(maxsplit=1)
+        cmd = parts[0].lower()
+        rest = parts[1].strip() if len(parts) > 1 else ""
 
     # Adding tasks
     if cmd == "+e":

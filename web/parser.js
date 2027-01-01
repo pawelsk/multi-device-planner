@@ -215,6 +215,13 @@
     return { label: ddmm, kind: "future" };
   }
 
+  const INDEX_FIRST_COMMANDS = new Set([
+    "ok", "done", "zrobione",
+    "przyp", "remind", "bell", "dzwonek",
+    "usun", "usuń", "del",
+    "termin"
+  ]);
+
   function parseCommand(raw, todayStr) {
     const trimmed = String(raw || "").trim();
     if (!trimmed) return { action: "empty", args: {} };
@@ -224,9 +231,18 @@
     if (["dev", "notatki", "notes"].includes(lower)) return { action: "dev", args: {} };
     if (["ustawienia", "settings", "config"].includes(lower)) return { action: "settings", args: {} };
 
-    const firstSpace = trimmed.search(/\s/);
-    const cmd = (firstSpace === -1 ? trimmed : trimmed.slice(0, firstSpace)).toLowerCase();
-    const rest = firstSpace === -1 ? "" : trimmed.slice(firstSpace).trim();
+    const splitParts = trimmed.split(/\s+/);
+    let cmd;
+    let rest;
+    // Commutativity (Issue #2): allow `<nr> <cmd> [args...]` as an alias for `<cmd> <nr> [args...]`.
+    if (splitParts.length >= 2 && /^\d+$/.test(splitParts[0]) && INDEX_FIRST_COMMANDS.has(splitParts[1].toLowerCase())) {
+      cmd = splitParts[1].toLowerCase();
+      rest = [splitParts[0]].concat(splitParts.slice(2)).join(" ").trim();
+    } else {
+      const firstSpace = trimmed.search(/\s/);
+      cmd = (firstSpace === -1 ? trimmed : trimmed.slice(0, firstSpace)).toLowerCase();
+      rest = firstSpace === -1 ? "" : trimmed.slice(firstSpace).trim();
+    }
 
     if (cmd === "+e") {
       const ex = extractDeadlineAndRemind(rest, todayStr);
@@ -250,7 +266,7 @@
       if (!Number.isInteger(idx) || idx < 1) return { action: "error", args: { message: "Użycie: ok <nr>" } };
       return { action: "done", args: { index: idx } };
     }
-    if (["przyp", "remind", "bell"].includes(cmd)) {
+    if (["przyp", "remind", "bell", "dzwonek"].includes(cmd)) {
       const idx = parseInt(rest, 10);
       if (!Number.isInteger(idx) || idx < 1) return { action: "error", args: { message: "Użycie: przyp <nr>" } };
       return { action: "toggle_remind", args: { index: idx } };

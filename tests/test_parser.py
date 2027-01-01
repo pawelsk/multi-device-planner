@@ -53,6 +53,18 @@ class TestParser(unittest.TestCase):
         self.assertEqual(parse_command("dev", self.today).action, "dev")
         self.assertEqual(parse_command("ustawienia", self.today).action, "settings")
 
+    def test_commutative_index_first_commands(self):
+        self.assertEqual(parse_command("4 ok", self.today), parse_command("ok 4", self.today))
+        self.assertEqual(parse_command("4 done", self.today), parse_command("done 4", self.today))
+        self.assertEqual(parse_command("2 przyp", self.today), parse_command("przyp 2", self.today))
+        self.assertEqual(parse_command("3 usun", self.today), parse_command("usun 3", self.today))
+        self.assertEqual(parse_command("1 up", self.today), parse_command("up 1", self.today))
+        self.assertEqual(parse_command("1 dół", self.today), parse_command("dół 1", self.today))
+        self.assertEqual(parse_command("4 przenies dev", self.today), parse_command("przenies 4 dev", self.today))
+        self.assertEqual(parse_command("2 termin @jutro", self.today), parse_command("termin 2 @jutro", self.today))
+        self.assertEqual(parse_command("2 edytuj Nowy opis", self.today), parse_command("edytuj 2 Nowy opis", self.today))
+        self.assertEqual(parse_command("5 przywroc", self.today), parse_command("przywroc 5", self.today))
+
     def test_badge_formatting(self):
         self.assertEqual(format_deadline_badge("2026-12-31", self.today), ("31.12", "overdue"))
         self.assertEqual(format_deadline_badge("2027-01-01", self.today), ("DZIŚ", "today"))

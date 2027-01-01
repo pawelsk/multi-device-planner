@@ -211,6 +211,39 @@ def _make_tray_icon() -> QIcon:
     return QIcon(pixmap)
 
 
+def _make_bell_icon(active: bool) -> QIcon:
+    """Render crisp outline/accent bell icon so inactive reminders still look like a bell."""
+    pixmap = QPixmap(28, 28)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    stroke = QColor(BADGE_TODAY if active else "#66707d")
+    pen = QPen(stroke, 2.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+    painter.setPen(pen)
+    if active:
+        painter.setBrush(QColor(251, 146, 60, 72))
+    else:
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+
+    from PySide6.QtGui import QPainterPath
+
+    bell = QPainterPath()
+    bell.moveTo(14, 4.5)
+    bell.cubicTo(9.5, 4.5, 7.2, 8.0, 7.2, 12.2)
+    bell.lineTo(7.2, 16.0)
+    bell.lineTo(4.8, 19.2)
+    bell.lineTo(23.2, 19.2)
+    bell.lineTo(20.8, 16.0)
+    bell.lineTo(20.8, 12.2)
+    bell.cubicTo(20.8, 8.0, 18.5, 4.5, 14, 4.5)
+    bell.closeSubpath()
+    painter.drawPath(bell)
+    # Clapper dot at bottom
+    painter.drawArc(11, 19, 6, 4.5, 180 * 16, 180 * 16)
+    painter.end()
+    return QIcon(pixmap)
+
+
 def _clear_layout(layout: QVBoxLayout | QHBoxLayout) -> None:
     """Safely clear Qt layout without ghost overlapping widgets on view switches."""
     while layout.count():
@@ -241,6 +274,14 @@ class TitleBar(QWidget):
         self.title_lbl.setToolTip(f"Task Organizer v{__version__}")
         self.title_lbl.setStyleSheet(f"color: {TEXT_PRIMARY}; font-weight: 600; font-size: 13px;")
         layout.addWidget(self.title_lbl)
+
+        self.version_lbl = QLabel(f"v{__version__}")
+        self.version_lbl.setToolTip(f"Zainstalowana wersja: Task Organizer v{__version__}")
+        self.version_lbl.setStyleSheet(
+            f"color: {TEXT_MUTED}; background: {BG_PANEL}; border: 1px solid {BORDER_SUBTLE}; "
+            "border-radius: 5px; padding: 0px 4px; font-size: 9px; font-weight: 600;"
+        )
+        layout.addWidget(self.version_lbl)
         layout.addStretch(1)
 
         self.btn_list = self._icon_btn("☰", "Lista EPAM / PRIV", self._win.show_list_view)
@@ -977,12 +1018,25 @@ class TaskOrganizerWindow(QWidget):
         )
         hl.addWidget(txt_lbl, 1)
 
-        bell_btn = QPushButton("🔔" if task.get("remind") else "·")
+        if not hasattr(self, "_bell_icon_on"):
+            self._bell_icon_on = _make_bell_icon(True)
+            self._bell_icon_off = _make_bell_icon(False)
+        bell_active = bool(task.get("remind"))
+        bell_btn = QPushButton()
+        bell_btn.setIcon(self._bell_icon_on if bell_active else self._bell_icon_off)
+        bell_btn.setIconSize(QSize(13, 13))
         bell_btn.setFixedSize(20, 20)
         bell_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        bell_btn.setToolTip("Przypomnienie push na Androidzie (09:05 / 18:05)")
+        bell_btn.setToolTip(
+            "Przypomnienie push na Androidzie: WŁ. (kliknij, aby wyłączyć)"
+            if bell_active
+            else "Przypomnienie push na Androidzie: WYŁ. (kliknij, aby włączyć)"
+        )
+        bell_hover = "rgba(251, 146, 60, 0.22)" if bell_active else "#2d333b"
+        bell_bg = "rgba(251, 146, 60, 0.12)" if bell_active else "transparent"
         bell_btn.setStyleSheet(
-            f"background: transparent; border: none; font-size: 11px; color: {BADGE_TODAY if task.get('remind') else '#484f58'};"
+            f"QPushButton {{ background: {bell_bg}; border: none; border-radius: 5px; padding: 0px; }}"
+            f"QPushButton:hover {{ background: {bell_hover}; }}"
         )
         bell_btn.clicked.connect(lambda _=False, tid=task["id"]: self._toggle_remind_by_id(tid))
         hl.addWidget(bell_btn, 0, Qt.AlignmentFlag.AlignTop)
@@ -1102,8 +1156,9 @@ class TaskOrganizerWindow(QWidget):
             "+e <treść> [@termin] [!] — dodaj do EPAM (! = push na Android)",
             "+p <treść> [@termin] [!] — dodaj do PRIV (aliasy: +, dodaj)",
             "+d <treść> — dodaj notatkę rozwojową DEV",
-            "ok <nr> — przekreśl / cofnij ukończenie",
-            "przyp <nr> — włącz / wyłącz push na Androidzie",
+            "ok <nr> (lub <nr> ok) — przekreśl / cofnij ukończenie",
+            "przyp <nr> (lub <nr> przyp) — włącz / wyłącz push",
+            "Komendy z numerem działają w obu kolejnościach (np. 4 ok, 4 usun)",
             "prio <nr1> <nr2> — zamień dwa zadania miejscami",
             "up <nr> / down <nr> — przesuń w sekcji",
             "termin <nr> <@termin|brak> — ustaw lub usuń termin",

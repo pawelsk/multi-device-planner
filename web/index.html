@@ -20,6 +20,7 @@
       <div class="brand">
         <span class="brand-dot" id="syncDot" aria-hidden="true"></span>
         <h1>Zadania</h1>
+        <span class="version-pill" id="appVersionBadge">v3.2.0</span>
         <span class="sync-label" id="syncLabel">Demo</span>
       </div>
       <div class="topbar-actions">
@@ -211,6 +212,10 @@
         </div>
       </div>
       <p class="settings-hint">Token zapisuje się wyłącznie lokalnie w pamięci przeglądarki tego urządzenia. Godziny przypomnień zapisują się w Giście i są odczytywane przez GitHub Actions (<code>notify.yml</code>).</p>
+      <div class="settings-version-row">
+        <span class="settings-version-text">Wersja PWA: <strong id="settingsVersionLabel">v3.2.0</strong></span>
+        <button type="button" class="btn-ghost btn-sm" id="btnForceUpdate">Wymuś aktualizację</button>
+      </div>
       <div class="sheet-actions">
         <button type="button" class="btn-ghost" id="btnResetConfig">Tryb demo</button>
         <div class="spacer"></div>

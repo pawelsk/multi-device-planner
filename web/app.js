@@ -2,6 +2,7 @@
   "use strict";
 
   const Core = globalThis.PlannerCore;
+  const APP_VERSION = "3.2.0";
   const CFG_KEY = "task_organizer_cfg_v3";
   const STATE_KEY = "task_organizer_state_v3";
   const DEFAULT_REPO = "pawelsk/multi-device-planner";
@@ -694,9 +695,33 @@
     document.addEventListener("visibilitychange", () => {
       if (document.visibilityState === "visible" && isConfigured()) syncNow(false);
     });
+
+    const btnForceUpdate = $("btnForceUpdate");
+    if (btnForceUpdate) {
+      btnForceUpdate.addEventListener("click", async () => {
+        showToast("Odświeżam aplikację...");
+        try {
+          if ("caches" in window) {
+            const keys = await caches.keys();
+            await Promise.all(keys.map((k) => caches.delete(k)));
+          }
+          if ("serviceWorker" in navigator) {
+            const regs = await navigator.serviceWorker.getRegistrations();
+            await Promise.all(regs.map((r) => r.update().catch(() => {})));
+          }
+        } catch (_err) {
+          /* ignore */
+        }
+        window.location.reload();
+      });
+    }
   }
 
   // Init
+  const topVer = $("appVersionBadge");
+  if (topVer) topVer.textContent = `v${APP_VERSION}`;
+  const setVer = $("settingsVersionLabel");
+  if (setVer) setVer.textContent = `v${APP_VERSION}`;
   bindEvents();
   render();
   if (isConfigured()) syncNow(false);

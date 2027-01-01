@@ -94,6 +94,17 @@ html, body {
 .brand-dot.syncing { background: var(--badge-today); }
 .brand-dot.error { background: var(--badge-overdue); }
 
+.version-pill {
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--text-muted);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: 999px;
+  padding: 1px 6px;
+  font-variant-numeric: tabular-nums;
+}
+
 .sync-label {
   font-size: 11px;
   color: var(--text-muted);
@@ -331,7 +342,7 @@ html, body {
   border: none;
   border-radius: 8px;
   background: transparent;
-  color: var(--text-dim);
+  color: #6f7a88;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -799,6 +810,32 @@ html, body {
 .settings-hint code {
   color: var(--epam-text);
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+.settings-version-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  background: var(--bg-main);
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+}
+
+.settings-version-text {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.settings-version-text strong {
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+}
+
+.btn-sm {
+  padding: 6px 10px;
+  font-size: 11.5px;
 }
 
 /* Toast */

@@ -94,3 +94,11 @@ test("ensureRecurringSeries seeds 2027 transfers, advances on done, and shows on
   assert.equal(activeBnp.length, 1);
   assert.equal(activeBnp[0].deadline, "2027-02-28");
 });
+
+test("parseCommand supports commutative index-first commands (4 ok, 2 przyp, 3 usun, 2 termin @jutro)", () => {
+  assert.deepEqual(Core.parseCommand("4 ok", "2027-01-01"), Core.parseCommand("ok 4", "2027-01-01"));
+  assert.deepEqual(Core.parseCommand("2 przyp", "2027-01-01"), Core.parseCommand("przyp 2", "2027-01-01"));
+  assert.deepEqual(Core.parseCommand("2 dzwonek", "2027-01-01"), Core.parseCommand("dzwonek 2", "2027-01-01"));
+  assert.deepEqual(Core.parseCommand("3 usun", "2027-01-01"), Core.parseCommand("usun 3", "2027-01-01"));
+  assert.deepEqual(Core.parseCommand("2 termin @jutro", "2027-01-01"), Core.parseCommand("termin 2 @jutro", "2027-01-01"));
+});
