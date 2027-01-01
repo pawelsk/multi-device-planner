@@ -12,7 +12,7 @@ on:
         description: "Wyślij testowe powiadomienie natychmiast"
         required: false
         type: boolean
-        default: true
+        default: false
 
 concurrency:
   group: task-organizer-notify
