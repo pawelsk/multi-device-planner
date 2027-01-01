@@ -131,6 +131,40 @@ class TestRecurringTransfers(unittest.TestCase):
             self.assertNotIn("Przelew EON", msg)
             mock_push.assert_called_once()
 
+    def test_custom_recurring_intervals_and_missing_deadline(self):
+        self.assertEqual(
+            next_recurrence_date("2027-01-14", {"series_key": "rent", "kind": "monthly_day", "day": 14}),
+            "2027-02-14",
+        )
+        self.assertEqual(
+            next_recurrence_date("2027-01-01", {"series_key": "clean", "kind": "every_n_weeks", "interval": 2}),
+            "2027-01-15",
+        )
+        self.assertEqual(
+            next_recurrence_date("2027-01-28", {"series_key": "water", "kind": "every_n_days", "interval": 5}),
+            "2027-02-02",
+        )
+        state = empty_state()
+        ensure_recurring_series(state)
+        state["tasks"].append({
+            "id": "custom-1",
+            "list": "PRIV",
+            "text": "Podlać kwiaty",
+            "deadline": None,
+            "remind": True,
+            "created_at": "2027-01-01T08:00:00Z",
+            "updated_at": "2027-01-01T10:00:00Z",
+            "done_at": "2027-01-01T10:00:00Z",
+            "deleted_at": None,
+            "order": None,
+            "recurrence": {"series_key": "custom-custom-1", "kind": "every_n_weeks", "interval": 2, "end_date": None},
+        })
+        self.assertTrue(ensure_recurring_series(state))
+        nxt = next((t for t in state["tasks"] if t["id"] == "recurring-custom-custom-1-2027-01-15"), None)
+        self.assertIsNotNone(nxt)
+        self.assertEqual(nxt["text"], "Podlać kwiaty")
+        self.assertEqual(nxt["deadline"], "2027-01-15")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -41,6 +41,17 @@ class TestNotifier(unittest.TestCase):
             find_due_slot(reconf, "Europe/Warsaw", ["08:05", "20:05"], {}),
             ("2027-07-15@08:05", "08:05"),
         )
+        # New 21:05 default under :11/:41 UTC cron in CET (20:11 UTC = 21:11 CET) & CEST (19:11 UTC = 21:11 CEST)
+        winter_2111 = datetime(2027, 1, 15, 20, 11, tzinfo=timezone.utc)
+        self.assertEqual(
+            find_due_slot(winter_2111, "Europe/Warsaw", ["09:05", "21:05"], {}),
+            ("2027-01-15@21:05", "21:05"),
+        )
+        summer_2111 = datetime(2027, 7, 15, 19, 11, tzinfo=timezone.utc)
+        self.assertEqual(
+            find_due_slot(summer_2111, "Europe/Warsaw", ["09:05", "21:05"], {}),
+            ("2027-07-15@21:05", "21:05"),
+        )
 
     def test_select_and_payload_polish_utf8(self):
         t_overdue = make_task("PRIV", "Odebrać paczkę", "2027-01-01", remind=True)

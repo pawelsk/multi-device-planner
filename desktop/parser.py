@@ -180,6 +180,8 @@ def parse_command(raw: str, today: date | None = None) -> ParsedCommand:
         return ParsedCommand("list", {})
     if lower in ("dev", "notatki", "notes"):
         return ParsedCommand("dev", {})
+    if lower in ("wish", "marzenia", "wishlist"):
+        return ParsedCommand("wish", {})
     if lower in ("ustawienia", "settings", "config"):
         return ParsedCommand("settings", {})
 
@@ -214,6 +216,13 @@ def parse_command(raw: str, today: date | None = None) -> ParsedCommand:
         if not body:
             return ParsedCommand("error", {"message": "Podaj treść notatki po +d"})
         return ParsedCommand("add_dev", {"text": body})
+
+    # Adding WISH item from command bar anywhere
+    if cmd in ("+w", "wish+"):
+        body = capitalize_first(rest)
+        if not body:
+            return ParsedCommand("error", {"message": "Podaj treść marzenia po +w"})
+        return ParsedCommand("add_wish", {"text": body})
 
     # Toggle done
     if cmd in ("ok", "done", "zrobione"):

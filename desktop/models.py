@@ -12,11 +12,12 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 SCHEMA_VERSION = 3
 DEFAULT_TIMEZONE = "Europe/Warsaw"
-DEFAULT_REMIND_HOURS = ["09:05", "18:05"]
+DEFAULT_REMIND_HOURS = ["09:05", "21:05"]
 VALID_LISTS = ("EPAM", "PRIV")
 TOMBSTONE_RETENTION_DAYS = 30
 SENT_SLOT_RETENTION_DAYS = 14
 SEED_TIMESTAMP = "2027-01-01T00:00:00Z"
+LEGACY_REMIND_MIGRATION_CUTOFF = "2027-01-01T19:00:00Z"
 
 # Recurring monthly bank transfers requested via DEV note (active through end of 2027).
 DEFAULT_RECURRING_SERIES: tuple[dict[str, Any], ...] = (
@@ -147,6 +148,9 @@ def normalize_deadline(value: Any) -> str | None:
     return raw
 
 
+VALID_RECURRENCE_KINDS = ("monthly_last_day", "monthly_day", "every_n_days", "every_n_weeks")
+
+
 def normalize_recurrence(raw: Any) -> dict[str, Any] | None:
     """Normalize optional recurrence metadata for single-active-instance recurring tasks."""
     if not isinstance(raw, dict):
@@ -154,7 +158,7 @@ def normalize_recurrence(raw: Any) -> dict[str, Any] | None:
     series_key = str(raw.get("series_key") or "").strip()
     kind = str(raw.get("kind") or "").strip()
     end_date = normalize_deadline(raw.get("end_date"))
-    if not series_key or kind not in ("monthly_last_day", "monthly_day"):
+    if not series_key or kind not in VALID_RECURRENCE_KINDS:
         return None
     out: dict[str, Any] = {
         "series_key": series_key,
@@ -167,7 +171,32 @@ def normalize_recurrence(raw: Any) -> dict[str, Any] | None:
         except (TypeError, ValueError):
             return None
         out["day"] = day_val
+    elif kind in ("every_n_days", "every_n_weeks"):
+        try:
+            interval = max(1, min(365, int(raw.get("interval", 1))))
+        except (TypeError, ValueError):
+            return None
+        out["interval"] = interval
     return out
+
+
+def format_recurrence_label(rec: dict[str, Any] | None) -> str:
+    """Return short Polish label for UI badge/tooltip."""
+    norm = normalize_recurrence(rec)
+    if norm is None:
+        return ""
+    kind = norm["kind"]
+    if kind == "monthly_last_day":
+        return "co mies. (ost.)"
+    if kind == "monthly_day":
+        return f"co mies. ({norm['day']}.)"
+    if kind == "every_n_weeks":
+        n = norm["interval"]
+        return "co tydz." if n == 1 else f"co {n} tyg."
+    if kind == "every_n_days":
+        n = norm["interval"]
+        return "codziennie" if n == 1 else f"co {n} dni"
+    return ""
 
 
 def normalize_task(raw: Any) -> dict[str, Any] | None:
@@ -278,6 +307,37 @@ def normalize_dev_note(raw: Any) -> dict[str, Any] | None:
     }
 
 
+def normalize_wish_item(raw: Any) -> dict[str, Any] | None:
+    """Normalize a single WISH item (loose wishlist: add/edit/delete)."""
+    now = utc_now_iso()
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return None
+        return {
+            "id": str(uuid.uuid4()),
+            "text": text,
+            "created_at": now,
+            "updated_at": now,
+            "deleted_at": None,
+        }
+    if not isinstance(raw, dict):
+        return None
+    text = str(raw.get("text", "")).strip()
+    if not text and not raw.get("deleted_at"):
+        return None
+    created_at = str(raw.get("created_at") or now).strip() or now
+    updated_at = str(raw.get("updated_at") or created_at).strip() or created_at
+    deleted_at = str(raw["deleted_at"]).strip() if raw.get("deleted_at") else None
+    return {
+        "id": str(raw.get("id") or uuid.uuid4()),
+        "text": text,
+        "created_at": created_at,
+        "updated_at": updated_at,
+        "deleted_at": deleted_at,
+    }
+
+
 def normalize_settings(raw: Any) -> dict[str, Any]:
     """Normalize shared planner settings stored inside tasks.json."""
     if not isinstance(raw, dict):
@@ -289,10 +349,18 @@ def normalize_settings(raw: Any) -> dict[str, Any]:
         for k, v in last_sent_raw.items():
             if isinstance(k, str) and isinstance(v, str) and k.strip():
                 last_sent[k.strip()] = v.strip()
+    updated_at = str(raw.get("settings_updated_at") or "").strip() or None
+    remind_hours = normalize_remind_hours(raw.get("remind_hours"))
+    # One-time migration for Issue #4: upgrade pre-19:00Z default ["09:05", "18:05"] -> ["09:05", "21:05"].
+    if remind_hours == ["09:05", "18:05"]:
+        dt_upd = parse_iso_datetime(updated_at)
+        cutoff = parse_iso_datetime(LEGACY_REMIND_MIGRATION_CUTOFF)
+        if dt_upd is None or (cutoff is not None and dt_upd < cutoff):
+            remind_hours = list(DEFAULT_REMIND_HOURS)
     return {
         "timezone": tz_raw,
-        "remind_hours": normalize_remind_hours(raw.get("remind_hours")),
-        "settings_updated_at": str(raw.get("settings_updated_at") or "").strip() or None,
+        "remind_hours": remind_hours,
+        "settings_updated_at": updated_at,
         "last_sent_slots": last_sent,
     }
 
@@ -305,6 +373,7 @@ def empty_state() -> dict[str, Any]:
         "settings": normalize_settings({}),
         "tasks": [],
         "dev_notes": [],
+        "wish_items": [],
     }
 
 
@@ -315,11 +384,13 @@ def normalize_state(raw: Any) -> dict[str, Any]:
     if isinstance(raw, list):
         tasks_raw = raw
         notes_raw: list[Any] = []
+        wishes_raw: list[Any] = []
         settings_raw: dict[str, Any] = {}
         updated_at = utc_now_iso()
     elif isinstance(raw, dict):
         tasks_raw = raw.get("tasks", [])
         notes_raw = raw.get("dev_notes", [])
+        wishes_raw = raw.get("wish_items", [])
         settings_raw = raw.get("settings", {})
         updated_at = str(raw.get("updated_at") or utc_now_iso()).strip() or utc_now_iso()
     else:
@@ -327,12 +398,14 @@ def normalize_state(raw: Any) -> dict[str, Any]:
 
     tasks = [t for item in (tasks_raw if isinstance(tasks_raw, list) else []) if (t := normalize_task(item))]
     notes = [n for item in (notes_raw if isinstance(notes_raw, list) else []) if (n := normalize_dev_note(item))]
+    wishes = [w for item in (wishes_raw if isinstance(wishes_raw, list) else []) if (w := normalize_wish_item(item))]
     return {
         "schema_version": SCHEMA_VERSION,
         "updated_at": updated_at,
         "settings": normalize_settings(settings_raw),
         "tasks": tasks,
         "dev_notes": notes,
+        "wish_items": wishes,
     }
 
 
@@ -426,7 +499,22 @@ def merge_states(local_raw: Any, remote_raw: Any, now_utc: datetime | None = Non
 
     merged_notes = _prune_old_tombstones(list(note_map.values()), now_dt)
 
-    # 3. Merge settings (latest settings_updated_at wins config; union last_sent_slots)
+    # 3. Merge wish_items by id (LWW + tombstone)
+    wish_map: dict[str, dict[str, Any]] = {}
+    for item in remote["wish_items"]:
+        wish_map[item["id"]] = copy.deepcopy(item)
+    for item in local["wish_items"]:
+        existing = wish_map.get(item["id"])
+        if existing is None:
+            wish_map[item["id"]] = copy.deepcopy(item)
+            continue
+        cmp = _compare_ts(item.get("updated_at"), existing.get("updated_at"))
+        if cmp > 0 or (cmp == 0 and (bool(item.get("deleted_at")) or not bool(existing.get("deleted_at")))):
+            wish_map[item["id"]] = copy.deepcopy(item)
+
+    merged_wishes = _prune_old_tombstones(list(wish_map.values()), now_dt)
+
+    # 4. Merge settings (latest settings_updated_at wins config; union last_sent_slots)
     l_set = local["settings"]
     r_set = remote["settings"]
     s_cmp = _compare_ts(l_set.get("settings_updated_at"), r_set.get("settings_updated_at"))
@@ -450,6 +538,7 @@ def merge_states(local_raw: Any, remote_raw: Any, now_utc: datetime | None = Non
         "settings": merged_settings,
         "tasks": merged_tasks,
         "dev_notes": merged_notes,
+        "wish_items": merged_wishes,
     }
 
 
@@ -493,6 +582,18 @@ def make_dev_note(text: str) -> dict[str, Any]:
     }
 
 
+def make_wish_item(text: str) -> dict[str, Any]:
+    """Create a fresh normalized WISH item dict."""
+    now = utc_now_iso()
+    return {
+        "id": str(uuid.uuid4()),
+        "text": text.strip(),
+        "created_at": now,
+        "updated_at": now,
+        "deleted_at": None,
+    }
+
+
 def get_series_key(task: dict[str, Any]) -> str | None:
     """Return recurrence series_key for a recurring task, or None."""
     rec = task.get("recurrence")
@@ -503,20 +604,24 @@ def get_series_key(task: dict[str, Any]) -> str | None:
 
 
 def next_recurrence_date(deadline_str: str, recurrence: dict[str, Any]) -> str | None:
-    """Compute next monthly deadline respecting end_date (handles Feb 28 / month lengths)."""
+    """Compute next recurring deadline respecting end_date (monthly, every N weeks, or every N days)."""
     dl_norm = normalize_deadline(deadline_str)
     rec = normalize_recurrence(recurrence)
     if not dl_norm or rec is None:
         return None
     cur = date.fromisoformat(dl_norm)
-    year = cur.year + (1 if cur.month == 12 else 0)
-    month = 1 if cur.month == 12 else cur.month + 1
-    last_day = calendar.monthrange(year, month)[1]
-    if rec["kind"] == "monthly_last_day":
-        target_day = last_day
+    kind = rec["kind"]
+    if kind == "every_n_days":
+        nxt_date = cur + timedelta(days=int(rec["interval"]))
+    elif kind == "every_n_weeks":
+        nxt_date = cur + timedelta(weeks=int(rec["interval"]))
     else:
-        target_day = min(int(rec["day"]), last_day)
-    nxt = date(year, month, target_day).isoformat()
+        year = cur.year + (1 if cur.month == 12 else 0)
+        month = 1 if cur.month == 12 else cur.month + 1
+        last_day = calendar.monthrange(year, month)[1]
+        target_day = last_day if kind == "monthly_last_day" else min(int(rec["day"]), last_day)
+        nxt_date = date(year, month, target_day)
+    nxt = nxt_date.isoformat()
     end_date = rec.get("end_date")
     if end_date and nxt > end_date:
         return None
@@ -545,6 +650,8 @@ def ensure_recurring_series(
         }
         if spec["kind"] == "monthly_day":
             rec["day"] = int(spec["day"])
+        elif spec["kind"] in ("every_n_days", "every_n_weeks"):
+            rec["interval"] = int(spec["interval"])
         ts = SEED_TIMESTAMP if is_initial else utc_now_iso()
         return {
             "id": f"recurring-{spec['series_key']}-{deadline_str}",
@@ -576,7 +683,6 @@ def ensure_recurring_series(
             continue
         if any(not t.get("deleted_at") and not t.get("done_at") for t in series_tasks):
             continue
-        # No active instance: inspect the latest instance by deadline.
         latest = max(series_tasks, key=lambda t: (t.get("deadline") or "", t.get("created_at") or ""))
         if latest.get("deleted_at"):
             continue
@@ -596,10 +702,12 @@ def ensure_recurring_series(
         if any(not t.get("deleted_at") and not t.get("done_at") for t in series_tasks):
             continue
         latest = max(series_tasks, key=lambda t: (t.get("deadline") or "", t.get("created_at") or ""))
-        if latest.get("deleted_at") or not latest.get("done_at") or not latest.get("deadline"):
+        if latest.get("deleted_at") or not latest.get("done_at"):
             continue
         rec = latest["recurrence"]
-        nxt = next_recurrence_date(latest["deadline"], rec)
+        base_dl = latest.get("deadline") or iso_to_local_date(latest.get("done_at"))
+        base_str = base_dl if isinstance(base_dl, str) else (base_dl.isoformat() if base_dl else today_in_tz().isoformat())
+        nxt = next_recurrence_date(base_str, rec)
         if nxt is not None:
             new_id = f"recurring-{key}-{nxt}"
             if new_id not in existing_ids:
@@ -610,6 +718,7 @@ def ensure_recurring_series(
                     "kind": rec["kind"],
                     "end_date": rec.get("end_date"),
                     "day": rec.get("day", 1),
+                    "interval": rec.get("interval", 1),
                     "remind": latest.get("remind", True),
                 }
                 tasks.append(_build_instance(spec, nxt, is_initial=False))

@@ -51,6 +51,9 @@ class TestParser(unittest.TestCase):
         self.assertIsNone(parse_command("termin 1 brak", self.today).args["deadline"])
         self.assertEqual(parse_command("przenieś 2 epam", self.today).args["list"], "EPAM")
         self.assertEqual(parse_command("dev", self.today).action, "dev")
+        self.assertEqual(parse_command("wish", self.today).action, "wish")
+        self.assertEqual(parse_command("marzenia", self.today).action, "wish")
+        self.assertEqual(parse_command("+w wyjazd w góry", self.today).args, {"text": "Wyjazd w góry"})
         self.assertEqual(parse_command("ustawienia", self.today).action, "settings")
 
     def test_commutative_index_first_commands(self):
@@ -121,7 +124,8 @@ class TestParser(unittest.TestCase):
         self.assertEqual(len(state["tasks"]), 2)
         self.assertFalse(state["tasks"][0]["remind"])
         self.assertEqual(state["tasks"][1]["list"], "PRIV")
-        self.assertEqual(state["settings"]["remind_hours"], ["09:05", "18:05"])
+        self.assertEqual(state["settings"]["remind_hours"], ["09:05", "21:05"])
+        self.assertEqual(state["wish_items"], [])
 
 
 if __name__ == "__main__":

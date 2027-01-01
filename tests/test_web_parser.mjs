@@ -101,4 +101,41 @@ test("parseCommand supports commutative index-first commands (4 ok, 2 przyp, 3 u
   assert.deepEqual(Core.parseCommand("2 dzwonek", "2027-01-01"), Core.parseCommand("dzwonek 2", "2027-01-01"));
   assert.deepEqual(Core.parseCommand("3 usun", "2027-01-01"), Core.parseCommand("usun 3", "2027-01-01"));
   assert.deepEqual(Core.parseCommand("2 termin @jutro", "2027-01-01"), Core.parseCommand("termin 2 @jutro", "2027-01-01"));
+  assert.equal(Core.parseCommand("wish", "2027-01-01").action, "wish");
+  assert.deepEqual(Core.parseCommand("+w nowa gitara", "2027-01-01"), { action: "add_wish", args: { text: "Nowa gitara" } });
+});
+
+test("v3.3.0: wish_items LWW merge, custom recurrence intervals, and 18:05 -> 21:05 migration", () => {
+  const merged = Core.mergeStates(
+    { wish_items: [{ id: "w1", text: "Stare", created_at: "2027-01-01T08:00:00Z", updated_at: "2027-01-01T09:00:00Z", deleted_at: null }] },
+    { wish_items: [{ id: "w1", text: "Nowsze", created_at: "2027-01-01T08:00:00Z", updated_at: "2027-01-01T10:00:00Z", deleted_at: null }] },
+    Date.parse("2027-01-02T12:00:00Z")
+  );
+  assert.equal(merged.wish_items[0].text, "Nowsze");
+
+  assert.equal(Core.nextRecurrenceDate("2027-01-01", { series_key: "biw", kind: "every_n_weeks", interval: 2 }), "2027-01-15");
+  assert.equal(Core.nextRecurrenceDate("2027-01-28", { series_key: "days", kind: "every_n_days", interval: 5 }), "2027-02-02");
+  assert.equal(Core.formatRecurrenceLabel({ series_key: "biw", kind: "every_n_weeks", interval: 2 }), "co 2 tyg.");
+
+  const st = Core.emptyState();
+  Core.ensureRecurringSeries(st);
+  st.tasks.push({
+    id: "custom-a",
+    list: "PRIV",
+    text: "Woda dla roślin",
+    deadline: null,
+    remind: true,
+    created_at: "2027-01-01T08:00:00Z",
+    updated_at: "2027-01-01T10:00:00Z",
+    done_at: "2027-01-01T10:00:00Z",
+    deleted_at: null,
+    order: null,
+    recurrence: { series_key: "custom-custom-a", kind: "every_n_weeks", interval: 2, end_date: null }
+  });
+  assert.equal(Core.ensureRecurringSeries(st), true);
+  assert.ok(st.tasks.find((t) => t.id === "recurring-custom-custom-a-2027-01-15"));
+
+  assert.deepEqual(Core.normalizeSettings({ remind_hours: ["09:05", "18:05"], settings_updated_at: null }).remind_hours, ["09:05", "21:05"]);
+  assert.deepEqual(Core.normalizeSettings({ remind_hours: ["09:05", "18:05"], settings_updated_at: "2027-01-01T15:00:00Z" }).remind_hours, ["09:05", "21:05"]);
+  assert.deepEqual(Core.normalizeSettings({ remind_hours: ["09:05", "18:05"], settings_updated_at: "2027-01-01T20:00:00Z" }).remind_hours, ["09:05", "18:05"]);
 });

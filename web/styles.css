@@ -14,6 +14,7 @@
   --priv-accent: #a371f7;
   --priv-text: #c4b5fd;
   --dev-accent: #3fb950;
+  --wish-accent: #e3b341;
 
   --first-epam-border: #f59e0b;
   --first-epam-bg: #231d15;
@@ -217,6 +218,7 @@ html, body {
 .epam-label { color: var(--epam-accent); }
 .priv-label { color: var(--priv-accent); }
 .dev-label { color: var(--dev-accent); }
+.wish-label { color: var(--wish-accent); }
 .hist-label { color: var(--text-muted); }
 
 .section-count {
@@ -336,6 +338,14 @@ html, body {
 .badge-future { color: var(--text-muted); background: rgba(139, 148, 158, 0.12); }
 .badge-done { color: var(--done-color); }
 
+.rec-badge {
+  color: var(--epam-text);
+  font-size: 11px;
+  font-weight: 700;
+  opacity: 0.9;
+  line-height: 1;
+}
+
 .bell-btn {
   width: 32px;
   height: 32px;
@@ -374,7 +384,7 @@ html, body {
   text-align: center;
 }
 
-/* Aux views (DEV & History) */
+/* Aux views (DEV, WISH & History) */
 .view-aux {
   padding: 10px 12px 4px;
 }
@@ -424,6 +434,34 @@ html, body {
   font-size: 13.5px;
   color: var(--text-primary);
   word-break: break-word;
+  cursor: pointer;
+  padding: 2px 0;
+  border-radius: 4px;
+}
+
+.dev-text:active {
+  background: rgba(255, 255, 255, 0.04);
+}
+
+.wish-card {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-left: 3px solid rgba(227, 179, 65, 0.65);
+  border-radius: var(--radius-md);
+  padding: 10px 11px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.wish-text {
+  flex: 1;
+  min-width: 0;
+  font-size: 13.5px;
+  color: var(--text-primary);
+  word-break: break-word;
+  cursor: pointer;
+  padding: 2px 0;
 }
 
 .dev-actions {
@@ -608,6 +646,10 @@ html, body {
   background: var(--dev-accent);
 }
 
+.send-btn.wish-mode {
+  background: var(--wish-accent);
+}
+
 .send-btn.priv-mode {
   background: var(--priv-accent);
 }
@@ -619,10 +661,10 @@ html, body {
 /* Bottom navigation */
 .bottom-nav {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
+  grid-template-columns: repeat(4, 1fr);
   background: #121519;
   border-top: 1px solid var(--border-subtle);
-  padding: 4px 8px calc(6px + var(--safe-bottom));
+  padding: 4px 6px calc(6px + var(--safe-bottom));
   flex-shrink: 0;
 }
 
@@ -652,10 +694,14 @@ html, body {
   color: var(--dev-accent);
 }
 
+.nav-btn.active[data-view="wish"] {
+  color: var(--wish-accent);
+}
+
 .nav-badge {
   position: absolute;
   top: 4px;
-  right: calc(50% - 26px);
+  right: calc(50% - 22px);
   min-width: 16px;
   height: 16px;
   padding: 0 4px;

@@ -20,7 +20,7 @@
       <div class="brand">
         <span class="brand-dot" id="syncDot" aria-hidden="true"></span>
         <h1>Zadania</h1>
-        <span class="version-pill" id="appVersionBadge">v3.2.0</span>
+        <span class="version-pill" id="appVersionBadge">v3.3.0</span>
         <span class="sync-label" id="syncLabel">Demo</span>
       </div>
       <div class="topbar-actions">
@@ -73,8 +73,18 @@
           <span class="section-label dev-label">Notatki rozwojowe (DEV)</span>
           <span class="section-count" id="devOpenCount">0</span>
         </div>
-        <p class="aux-hint">Zapisuj pomysły z telefonu — na PC/laptopie zobaczysz je od razu albo wyślesz jako GitHub Issue.</p>
+        <p class="aux-hint">Dotknij tekst notatki, aby edytować. Zapisane pomysły zobaczysz od razu na PC/laptopie lub wyślesz jako GitHub Issue.</p>
         <div class="aux-scroll" id="devList"></div>
+      </section>
+
+      <!-- WISH VIEW -->
+      <section id="viewWish" class="view view-aux" aria-label="Lista marzeń WISH">
+        <div class="panel-header aux-header">
+          <span class="section-label wish-label">Lista marzeń (WISH)</span>
+          <span class="section-count" id="wishCount">0</span>
+        </div>
+        <p class="aux-hint">Luźna lista marzeń i pomysłów na przyszłość — dotknij, aby edytować.</p>
+        <div class="aux-scroll" id="wishList"></div>
       </section>
 
       <!-- HISTORY VIEW -->
@@ -106,7 +116,7 @@
         </button>
       </div>
       <div class="composer-row">
-        <input id="composerInput" type="text" placeholder="Dodaj zadanie lub +e / +p / +d / @jutro !" enterkeyhint="done">
+        <input id="composerInput" type="text" placeholder="Dodaj zadanie lub +e / +p / +d / +w / @jutro !" enterkeyhint="done">
         <button id="composerSubmit" type="submit" class="send-btn" aria-label="Dodaj">
           <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
             <line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/>
@@ -130,6 +140,12 @@
         </svg>
         <span>DEV</span>
         <span class="nav-badge hidden" id="navDevBadge">0</span>
+      </button>
+      <button type="button" class="nav-btn" data-view="wish" id="navWish">
+        <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/>
+        </svg>
+        <span>WISH</span>
       </button>
       <button type="button" class="nav-btn" data-view="history" id="navHistory">
         <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -165,6 +181,24 @@
           <input type="date" id="editDeadline">
         </div>
       </div>
+      <div class="field-row">
+        <div class="field">
+          <label for="editRecKind">Powtarzanie</label>
+          <select id="editRecKind">
+            <option value="none">Brak</option>
+            <option value="monthly_day">Co miesiąc (dzień)</option>
+            <option value="monthly_last_day">Co miesiąc (ostatni)</option>
+            <option value="weekly">Co tydzień</option>
+            <option value="biweekly">Co 2 tygodnie</option>
+            <option value="every_n_weeks">Co N tygodni</option>
+            <option value="every_n_days">Co N dni</option>
+          </select>
+        </div>
+        <div class="field hidden" id="editRecParamWrap">
+          <label for="editRecParam" id="editRecParamLabel">Dzień (1–31)</label>
+          <input type="number" id="editRecParam" min="1" max="365" value="14">
+        </div>
+      </div>
       <label class="toggle-row">
         <input type="checkbox" id="editRemind">
         <span>Przypomnienie push (ntfy) na ten dzień / zaległe</span>
@@ -180,6 +214,24 @@
         <div class="spacer"></div>
         <button type="button" class="btn-ghost" id="btnEditCancel">Anuluj</button>
         <button type="button" class="btn-primary" id="btnEditSave">Zapisz</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- DEV note / WISH item edit bottom sheet -->
+  <div id="noteEditOverlay" class="overlay hidden" role="dialog" aria-modal="true" aria-labelledby="noteEditTitle">
+    <div class="sheet">
+      <div class="sheet-handle"></div>
+      <h2 id="noteEditTitle">Edytuj notatkę</h2>
+      <div class="field">
+        <label for="noteEditText">Treść</label>
+        <textarea id="noteEditText" rows="3"></textarea>
+      </div>
+      <div class="sheet-actions">
+        <button type="button" class="btn-danger" id="btnNoteEditDelete">Usuń</button>
+        <div class="spacer"></div>
+        <button type="button" class="btn-ghost" id="btnNoteEditCancel">Anuluj</button>
+        <button type="button" class="btn-primary" id="btnNoteEditSave">Zapisz</button>
       </div>
     </div>
   </div>
@@ -204,7 +256,7 @@
       <div class="field-row">
         <div class="field">
           <label for="cfgRemindHours">Godziny push (ntfy)</label>
-          <input type="text" id="cfgRemindHours" placeholder="09:05, 18:05">
+          <input type="text" id="cfgRemindHours" placeholder="09:05, 21:05">
         </div>
         <div class="field">
           <label for="cfgTimezone">Strefa czasowa</label>
@@ -213,7 +265,7 @@
       </div>
       <p class="settings-hint">Token zapisuje się wyłącznie lokalnie w pamięci przeglądarki tego urządzenia. Godziny przypomnień zapisują się w Giście i są odczytywane przez GitHub Actions (<code>notify.yml</code>).</p>
       <div class="settings-version-row">
-        <span class="settings-version-text">Wersja PWA: <strong id="settingsVersionLabel">v3.2.0</strong></span>
+        <span class="settings-version-text">Wersja PWA: <strong id="settingsVersionLabel">v3.3.0</strong></span>
         <button type="button" class="btn-ghost btn-sm" id="btnForceUpdate">Wymuś aktualizację</button>
       </div>
       <div class="sheet-actions">

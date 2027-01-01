@@ -7,11 +7,13 @@
 
   const SCHEMA_VERSION = 3;
   const DEFAULT_TIMEZONE = "Europe/Warsaw";
-  const DEFAULT_REMIND_HOURS = ["09:05", "18:05"];
+  const DEFAULT_REMIND_HOURS = ["09:05", "21:05"];
   const VALID_LISTS = ["EPAM", "PRIV"];
+  const VALID_RECURRENCE_KINDS = ["monthly_last_day", "monthly_day", "every_n_days", "every_n_weeks"];
   const TOMBSTONE_RETENTION_DAYS = 30;
   const SENT_SLOT_RETENTION_DAYS = 14;
   const SEED_TIMESTAMP = "2027-01-01T00:00:00Z";
+  const LEGACY_REMIND_MIGRATION_CUTOFF = "2027-01-01T19:00:00Z";
 
   const DEFAULT_RECURRING_SERIES = [
     { series_key: "przelew-bnp", list: "PRIV", text: "Przelew BNP", kind: "monthly_last_day", start_date: "2026-12-31", end_date: "2027-12-31", remind: true },
@@ -229,6 +231,7 @@
     if (["log", "historia", "hist"].includes(lower)) return { action: "history", args: {} };
     if (["lista", "back", "zadania"].includes(lower)) return { action: "list", args: {} };
     if (["dev", "notatki", "notes"].includes(lower)) return { action: "dev", args: {} };
+    if (["wish", "marzenia", "wishlist"].includes(lower)) return { action: "wish", args: {} };
     if (["ustawienia", "settings", "config"].includes(lower)) return { action: "settings", args: {} };
 
     const splitParts = trimmed.split(/\s+/);
@@ -260,6 +263,11 @@
       const body = capitalizeFirst(rest);
       if (!body) return { action: "error", args: { message: "Podaj treść notatki po +d" } };
       return { action: "add_dev", args: { text: body } };
+    }
+    if (cmd === "+w" || cmd === "wish+") {
+      const body = capitalizeFirst(rest);
+      if (!body) return { action: "error", args: { message: "Podaj treść marzenia po +w" } };
+      return { action: "add_wish", args: { text: body } };
     }
     if (["ok", "done", "zrobione"].includes(cmd)) {
       const idx = parseInt(rest, 10);
@@ -300,14 +308,28 @@
     const seriesKey = String(raw.series_key || "").trim();
     const kind = String(raw.kind || "").trim();
     const endDate = normalizeDeadline(raw.end_date);
-    if (!seriesKey || !["monthly_last_day", "monthly_day"].includes(kind)) return null;
+    if (!seriesKey || !VALID_RECURRENCE_KINDS.includes(kind)) return null;
     const out = { series_key: seriesKey, kind, end_date: endDate };
     if (kind === "monthly_day") {
       const dayVal = Math.trunc(Number(raw.day));
       if (Number.isNaN(dayVal) || dayVal < 1) return null;
       out.day = Math.max(1, Math.min(31, dayVal));
+    } else if (kind === "every_n_days" || kind === "every_n_weeks") {
+      const interval = Math.trunc(Number(raw.interval));
+      if (Number.isNaN(interval) || interval < 1) return null;
+      out.interval = Math.max(1, Math.min(365, interval));
     }
     return out;
+  }
+
+  function formatRecurrenceLabel(rec) {
+    const norm = normalizeRecurrence(rec);
+    if (!norm) return "";
+    if (norm.kind === "monthly_last_day") return "co mies. (ost.)";
+    if (norm.kind === "monthly_day") return `co mies. (${norm.day}.)`;
+    if (norm.kind === "every_n_weeks") return norm.interval === 1 ? "co tydz." : `co ${norm.interval} tyg.`;
+    if (norm.kind === "every_n_days") return norm.interval === 1 ? "codziennie" : `co ${norm.interval} dni`;
+    return "";
   }
 
   function normalizeTask(raw) {
@@ -370,6 +392,27 @@
     };
   }
 
+  function normalizeWishItem(raw) {
+    const now = utcNowIso();
+    if (typeof raw === "string") {
+      const text = raw.trim();
+      if (!text) return null;
+      return { id: uuid(), text, created_at: now, updated_at: now, deleted_at: null };
+    }
+    if (!raw || typeof raw !== "object") return null;
+    const text = String(raw.text || "").trim();
+    if (!text && !raw.deleted_at) return null;
+    const createdAt = String(raw.created_at || now).trim() || now;
+    const updatedAt = String(raw.updated_at || createdAt).trim() || createdAt;
+    return {
+      id: String(raw.id || uuid()),
+      text,
+      created_at: createdAt,
+      updated_at: updatedAt,
+      deleted_at: raw.deleted_at ? String(raw.deleted_at).trim() : null
+    };
+  }
+
   function normalizeSettings(raw) {
     const obj = raw && typeof raw === "object" ? raw : {};
     const lastSent = {};
@@ -380,10 +423,20 @@
         }
       }
     }
+    const updatedAt = obj.settings_updated_at ? String(obj.settings_updated_at).trim() : null;
+    let remindHours = normalizeRemindHours(obj.remind_hours);
+    // One-time migration for Issue #4: upgrade pre-19:00Z default ["09:05", "18:05"] -> ["09:05", "21:05"].
+    if (remindHours.length === 2 && remindHours[0] === "09:05" && remindHours[1] === "18:05") {
+      const msUpd = updatedAt ? Date.parse(updatedAt) : NaN;
+      const msCut = Date.parse(LEGACY_REMIND_MIGRATION_CUTOFF);
+      if (Number.isNaN(msUpd) || msUpd < msCut) {
+        remindHours = DEFAULT_REMIND_HOURS.slice();
+      }
+    }
     return {
       timezone: String(obj.timezone || DEFAULT_TIMEZONE).trim() || DEFAULT_TIMEZONE,
-      remind_hours: normalizeRemindHours(obj.remind_hours),
-      settings_updated_at: obj.settings_updated_at ? String(obj.settings_updated_at).trim() : null,
+      remind_hours: remindHours,
+      settings_updated_at: updatedAt,
       last_sent_slots: lastSent
     };
   }
@@ -394,7 +447,8 @@
       updated_at: utcNowIso(),
       settings: normalizeSettings({}),
       tasks: [],
-      dev_notes: []
+      dev_notes: [],
+      wish_items: []
     };
   }
 
@@ -402,6 +456,7 @@
     if (!raw) return emptyState();
     let tasksRaw = [];
     let notesRaw = [];
+    let wishesRaw = [];
     let settingsRaw = {};
     let updatedAt = utcNowIso();
     if (Array.isArray(raw)) {
@@ -409,6 +464,7 @@
     } else if (typeof raw === "object") {
       tasksRaw = Array.isArray(raw.tasks) ? raw.tasks : [];
       notesRaw = Array.isArray(raw.dev_notes) ? raw.dev_notes : [];
+      wishesRaw = Array.isArray(raw.wish_items) ? raw.wish_items : [];
       settingsRaw = raw.settings || {};
       updatedAt = String(raw.updated_at || updatedAt).trim() || updatedAt;
     }
@@ -417,7 +473,8 @@
       updated_at: updatedAt,
       settings: normalizeSettings(settingsRaw),
       tasks: tasksRaw.map(normalizeTask).filter(Boolean),
-      dev_notes: notesRaw.map(normalizeDevNote).filter(Boolean)
+      dev_notes: notesRaw.map(normalizeDevNote).filter(Boolean),
+      wish_items: wishesRaw.map(normalizeWishItem).filter(Boolean)
     };
   }
 
@@ -495,6 +552,20 @@
       noteMap.set(item.id, winner);
     }
 
+    const wishMap = new Map();
+    for (const item of remote.wish_items) wishMap.set(item.id, { ...item });
+    for (const item of local.wish_items) {
+      const existing = wishMap.get(item.id);
+      if (!existing) {
+        wishMap.set(item.id, { ...item });
+        continue;
+      }
+      const cmp = compareTs(item.updated_at, existing.updated_at);
+      if (cmp > 0 || (cmp === 0 && (Boolean(item.deleted_at) || !Boolean(existing.deleted_at)))) {
+        wishMap.set(item.id, { ...item });
+      }
+    }
+
     const sCmp = compareTs(local.settings.settings_updated_at, remote.settings.settings_updated_at);
     const chosenSet = sCmp >= 0 ? local.settings : remote.settings;
     const unionSlots = { ...remote.settings.last_sent_slots, ...local.settings.last_sent_slots };
@@ -510,7 +581,8 @@
         last_sent_slots: pruneSentSlots(unionSlots, nowMs)
       },
       tasks: pruneTombstones(Array.from(taskMap.values()), nowMs),
-      dev_notes: pruneTombstones(Array.from(noteMap.values()), nowMs)
+      dev_notes: pruneTombstones(Array.from(noteMap.values()), nowMs),
+      wish_items: pruneTombstones(Array.from(wishMap.values()), nowMs)
     };
   }
 
@@ -540,12 +612,20 @@
     const dlNorm = normalizeDeadline(deadlineStr);
     const rec = normalizeRecurrence(recurrence);
     if (!dlNorm || !rec) return null;
-    const [y, m] = dlNorm.split("-").map(Number);
-    const nextYear = m === 12 ? y + 1 : y;
-    const nextMonth = m === 12 ? 1 : m + 1;
-    const lastDay = new Date(Date.UTC(nextYear, nextMonth, 0)).getUTCDate();
-    const targetDay = rec.kind === "monthly_last_day" ? lastDay : Math.min(rec.day, lastDay);
-    const nxt = `${nextYear}-${pad2(nextMonth)}-${pad2(targetDay)}`;
+    let nxt;
+    if (rec.kind === "every_n_days") {
+      nxt = addDays(dlNorm, rec.interval);
+    } else if (rec.kind === "every_n_weeks") {
+      nxt = addDays(dlNorm, rec.interval * 7);
+    } else {
+      const [y, m] = dlNorm.split("-").map(Number);
+      const nextYear = m === 12 ? y + 1 : y;
+      const nextMonth = m === 12 ? 1 : m + 1;
+      const lastDay = new Date(Date.UTC(nextYear, nextMonth, 0)).getUTCDate();
+      const targetDay = rec.kind === "monthly_last_day" ? lastDay : Math.min(rec.day, lastDay);
+      nxt = `${nextYear}-${pad2(nextMonth)}-${pad2(targetDay)}`;
+    }
+    if (!nxt) return null;
     if (rec.end_date && nxt > rec.end_date) return null;
     return nxt;
   }
@@ -564,6 +644,7 @@
         end_date: spec.end_date || null
       };
       if (spec.kind === "monthly_day") rec.day = Number(spec.day);
+      else if (spec.kind === "every_n_days" || spec.kind === "every_n_weeks") rec.interval = Number(spec.interval);
       const ts = isInitial ? SEED_TIMESTAMP : utcNowIso();
       return {
         id: `recurring-${spec.series_key}-${deadlineStr}`,
@@ -618,6 +699,7 @@
       const sk = getSeriesKey(t);
       if (sk && !knownKeys.has(sk)) customKeys.add(sk);
     }
+    const tzName = (state.settings && state.settings.timezone) || DEFAULT_TIMEZONE;
     for (const key of Array.from(customKeys).sort()) {
       const seriesTasks = tasks.filter((t) => getSeriesKey(t) === key);
       if (seriesTasks.some((t) => !t.deleted_at && !t.done_at)) continue;
@@ -626,9 +708,10 @@
         return cmpDl !== 0 ? cmpDl : (b.created_at || "").localeCompare(a.created_at || "");
       });
       const latest = seriesTasks[0];
-      if (latest.deleted_at || !latest.done_at || !latest.deadline) continue;
+      if (latest.deleted_at || !latest.done_at) continue;
       const rec = latest.recurrence;
-      const nxt = nextRecurrenceDate(latest.deadline, rec);
+      const baseDate = latest.deadline || isoToLocalDateStr(latest.done_at, tzName) || todayDateStr(tzName);
+      const nxt = nextRecurrenceDate(baseDate, rec);
       if (nxt) {
         const newId = `recurring-${key}-${nxt}`;
         if (!existingIds.has(newId)) {
@@ -639,6 +722,7 @@
             kind: rec.kind,
             end_date: rec.end_date,
             day: rec.day || 1,
+            interval: rec.interval || 1,
             remind: latest.remind
           }, nxt, false));
           existingIds.add(newId);
@@ -720,6 +804,17 @@
     };
   }
 
+  function makeWishItem(text) {
+    const now = utcNowIso();
+    return {
+      id: uuid(),
+      text: String(text || "").trim(),
+      created_at: now,
+      updated_at: now,
+      deleted_at: null
+    };
+  }
+
   function insertTaskRespectingOrder(tasks, newTask) {
     const active = tasks.filter((t) => !t.deleted_at && !t.done_at && t.list === newTask.list);
     const usesOrder = active.some((t) => t.order !== null && t.order !== undefined);
@@ -775,6 +870,7 @@
     DEFAULT_TIMEZONE,
     DEFAULT_REMIND_HOURS,
     DEFAULT_RECURRING_SERIES,
+    VALID_RECURRENCE_KINDS,
     utcNowIso,
     todayDateStr,
     isoToLocalDateStr,
@@ -783,6 +879,7 @@
     normalizeRemindHours,
     normalizeDeadline,
     normalizeRecurrence,
+    formatRecurrenceLabel,
     getSeriesKey,
     nextRecurrenceDate,
     ensureRecurringSeries,
@@ -792,6 +889,7 @@
     parseCommand,
     normalizeTask,
     normalizeDevNote,
+    normalizeWishItem,
     normalizeSettings,
     emptyState,
     normalizeState,
@@ -799,6 +897,7 @@
     partitionTasks,
     makeTask,
     makeDevNote,
+    makeWishItem,
     insertTaskRespectingOrder,
     moveTaskRelative
   };

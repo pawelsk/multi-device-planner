@@ -1,9 +1,9 @@
-# Task Organizer `v3.0` — Multi-Device Planner
+# Task Organizer `v3.3` — Multi-Device Planner
 
 Lekki planer działający jednocześnie na:
-- **PC domowym i laptopie służbowym** (Windows, bezramkowy widżet `PySide6` *always on top*, obsługa monitorów / KVM, tray, auto-update z GitHub Releases),
-- **Androidzie — POCO F8 Ultra** (dotykowa aplikacja **PWA** na GitHub Pages z widokiem **`EPAM` + `PRIV` obok siebie** oraz osobną zakładką **`DEV`**),
-- **Powiadomieniach push** (`ntfy.sh` + aplikacja `ntfy` z Google Play oparta o FCM, niezawodna na HyperOS) — domyślnie o **`09:05`** i **`18:05`** (`Europe/Warsaw`, edytowalne z poziomu Ustawień aplikacji).
+- **PC domowym i laptopie służbowym** (Windows, bezramkowy widżet `PySide6` *always on top*, kwadratowe checkboxy, edycja dwuklikiem, obsługa monitorów / KVM, tray, auto-update z GitHub Releases),
+- **Androidzie — POCO F8 Ultra** (dotykowa aplikacja **PWA** na GitHub Pages z widokiem **`EPAM` + `PRIV` obok siebie** oraz osobnymi zakładkami **`DEV`**, **`WISH`** i **`Historia`**),
+- **Powiadomieniach push** (`ntfy.sh` + aplikacja `ntfy` z Google Play oparta o FCM, niezawodna na HyperOS) — domyślnie o **`09:05`** i **`21:05`** (`Europe/Warsaw`, edytowalne z poziomu Ustawień aplikacji).
 
 Zero własnego serwera, zero Termuxa, zero ręcznego wysyłania `.exe` między PC a laptopem.
 
@@ -25,10 +25,11 @@ Zero własnego serwera, zero Termuxa, zero ręcznego wysyłania `.exe` między P
 ```
 
 Kluczowe decyzje projektowe:
-- **3-device merge bez konfliktów**: każdy element (`task` i `dev_note`) ma `updated_at` i `deleted_at` (*tombstone*), dzięki czemu zmiany z telefonu offline nie nadpisują zadań dodanych wcześniej na PC/laptopie.
-- **Brak dubli i obsługa DST (zima/lato)**: `notify.yml` odpala się co godzinę o `:05` UTC, a `notifier/notify.py` sprawdza lokalny czas (`Europe/Warsaw`) z oknem `120 min` i zapisuje wysłane sloty (`last_sent_slots`) w Giście.
+- **3-device merge bez konfliktów**: każdy element (`task`, `dev_note`, `wish_item`) ma `updated_at` i `deleted_at` (*tombstone*), dzięki czemu zmiany z telefonu offline nie nadpisują zadań dodanych wcześniej na PC/laptopie.
+- **Brak dubli i obsługa DST (zima/lato)**: `notify.yml` odpala się co pół godziny w mniej obciążonych minutach (`:11` i `:41` UTC), a `notifier/notify.py` sprawdza lokalny czas (`Europe/Warsaw`) z oknem `120 min` i zapisuje wysłane sloty (`last_sent_slots`) w Giście.
 - **Polskie znaki bez błędów**: `notify.py` wysyła JSON UTF-8 na główny endpoint `https://ntfy.sh/` zamiast nagłówków HTTP (które potrafią się wywrócić na `ą, ć, ę, ł...`).
-- **Tylko zadania z dzwonkiem `🔔` (`remind: true`)**: powiadomienia dostajesz dla zadań z `deadline <= dziś` lub bez terminu, które mają włączony dzwonek. Wieczorny slot `18:05` milczy, jeśli wszystko oznaczone zostało już zrobione.
+- **Tylko zadania z dzwonkiem `🔔` (`remind: true`)**: powiadomienia dostajesz dla zadań z `deadline <= dziś` lub bez terminu, które mają włączony dzwonek. Wieczorny slot `21:05` milczy, jeśli wszystko oznaczone zostało już zrobione.
+- **Zadania powtarzalne**: w edycji zadania (dwuklik na desktopie lub dotknięcie zadania na telefonie) możesz ustawić `Powtarzanie`: co miesiąc wybranego dnia (np. `14.`), ostatni dzień miesiąca, co tydzień, co 2 tygodnie, co `N` tygodni albo co `N` dni.
 
 ---
 
@@ -74,10 +75,9 @@ Kluczowe decyzje projektowe:
 
 ## Rekonfiguracja godzin powiadomień
 
-Domyślne godziny to **`09:05`** i **`18:05`** (`Europe/Warsaw`).
+Domyślne godziny to **`09:05`** i **`21:05`** (`Europe/Warsaw`).
 - Możesz zmienić godziny w oknie **Ustawienia** na PC lub w telefonie (zapisują się w Giście w `settings.remind_hours`).
-- Dla dowolnych godzin kończących się na **`:05`** (np. `08:05, 17:05, 20:05`) nie musisz ruszać żadnego pliku YAML.
-- Jeśli chcesz inne minuty (np. `08:30`), zmień linię `cron: "5 * * * *"` w `.github/workflows/notify.yml` na `cron: "*/15 * * * *"`.
+- Harmonogram w `.github/workflows/notify.yml` sprawdza powiadomienia co 30 minut (`cron: "11,41 * * * *"`), więc działa dla dowolnych godzin bez zmian w YAML.
 
 ---
 
@@ -88,15 +88,16 @@ Domyślne godziny to **`09:05`** i **`18:05`** (`Europe/Warsaw`).
 | `+e <treść> [@termin] [!]` | — | Dodaje zadanie do `EPAM` (`!` włącza push `ntfy`) |
 | `+p <treść> [@termin] [!]` | `+`, `dodaj` | Dodaje zadanie do `PRIV` |
 | `+d <treść>` | `dev+` | Dodaje notatkę rozwojową do `DEV` |
-| `ok <nr>` | `done`, `zrobione` | Przekreśla / cofa ukończenie |
-| `przyp <nr>` | `remind`, `bell` | Włącza / wyłącza przypomnienie push dla zadania |
+| `+w <treść>` | `wish+` | Dodaje marzenie do listy `WISH` |
+| `ok <nr>` (lub `<nr> ok`) | `done`, `zrobione` | Przekreśla / cofa ukończenie |
+| `przyp <nr>` (lub `<nr> przyp`) | `remind`, `bell`, `dzwonek` | Włącza / wyłącza przypomnienie push dla zadania |
 | `prio <nr1> <nr2>` | `zamien`, `swap` | Zamienia dwa aktywne zadania miejscami |
 | `up <nr>` / `down <nr>` | `gora`/`góra`, `dol`/`dół` | Przesuwa w obrębie sekcji |
 | `termin <nr> <@termin\|brak>` | — | Zmienia lub usuwa termin |
-| `edytuj <nr> <treść> [@termin] [!]` | — | Edytuje zadanie (desktop) |
-| `przenies <nr> <epam\|priv>` | `przenieś`, `mv` | Przenosi między listami (desktop) |
-| `usun <nr>` | `usuń`, `del` | Usuwa zadanie (tombstone) |
-| `dev` / `log` / `lista` / `ustawienia` / `pomoc` | — | Przełączanie widoków |
+| `edytuj <nr> <treść> [@termin] [!]` | — | Edytuje zadanie (desktop; także dwuklik na tekst) |
+| `przenies <nr> <epam\|priv\|dev>` | `przenieś`, `mv` | Przenosi między listami lub do `DEV` (desktop) |
+| `usun <nr>` (lub `<nr> usun`) | `usuń`, `del` | Usuwa zadanie (tombstone) |
+| `dev` / `wish` / `log` / `lista` / `ustawienia` / `pomoc` | — | Przełączanie widoków |
 | `szukaj <tekst>` | `find` | Filtruje Historię (desktop) |
 | `przywroc <nr>` | `przywróć`, `restore` | Przywraca zadanie z Historii |
 

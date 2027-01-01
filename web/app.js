@@ -2,7 +2,7 @@
   "use strict";
 
   const Core = globalThis.PlannerCore;
-  const APP_VERSION = "3.2.0";
+  const APP_VERSION = "3.3.0";
   const CFG_KEY = "task_organizer_cfg_v3";
   const STATE_KEY = "task_organizer_state_v3";
   const DEFAULT_REPO = "pawelsk/multi-device-planner";
@@ -16,6 +16,7 @@
   let draftDeadline = null;
   let draftRemind = false;
   let editingTaskId = null;
+  let editingNoteTarget = null; // { kind: "dev" | "wish", id: string }
   let syncInFlight = false;
   let mutationQueued = false;
   let toastTimer = null;
@@ -54,15 +55,21 @@
     const in3 = Core.addDays(today, 3);
     const now = Core.utcNowIso();
     const oldDone = new Date(Date.now() - 2 * 86400 * 1000).toISOString().replace(/\.\d{3}Z$/, "Z");
+    const recurringSample = {
+      ...Core.makeTask("PRIV", "Zapłacić rachunek za prąd", in3, true),
+      created_at: "2027-01-01T08:15:00Z",
+      recurrence: { series_key: "demo-monthly-14", kind: "monthly_day", day: 14, end_date: null }
+    };
     return {
       schema_version: 3,
       updated_at: now,
-      settings: Core.normalizeSettings({ timezone: Core.DEFAULT_TIMEZONE, remind_hours: ["09:05", "18:05"] }),
+      settings: Core.normalizeSettings({ timezone: Core.DEFAULT_TIMEZONE, remind_hours: ["09:05", "21:05"] }),
       tasks: [
         { ...Core.makeTask("EPAM", "Przygotować summary sprintu dla zespołu", today, true), created_at: "2027-01-01T08:00:00Z" },
         { ...Core.makeTask("EPAM", "Ustawić spotkanie sync z klientem", tomorrow, true), created_at: "2027-01-01T08:10:00Z" },
         { ...Core.makeTask("EPAM", "Przejrzeć otwarte PR-y w API", in3, false), created_at: "2027-01-01T08:20:00Z" },
         { ...Core.makeTask("PRIV", "Odebrać paczkę z paczkomatu", yesterday, true), created_at: "2027-01-01T08:05:00Z" },
+        recurringSample,
         { ...Core.makeTask("PRIV", "Kupić filtr do ekspresu", null, false), created_at: "2027-01-01T08:30:00Z" },
         { ...Core.makeTask("PRIV", "Zapłacić rachunek za internet", today, false), done_at: now },
         { ...Core.makeTask("EPAM", "Wysłać notatkę po retro", yesterday, false), done_at: oldDone }
@@ -70,6 +77,10 @@
       dev_notes: [
         { ...Core.makeDevNote("Dodać globalny skrót klawiszowy Ctrl+Alt+Z na desktopie") },
         { ...Core.makeDevNote("Sprawdzić działanie widgetu na ekranie głównym HyperOS") }
+      ],
+      wish_items: [
+        { ...Core.makeWishItem("Weekendowy wyjazd w Bieszczady") },
+        { ...Core.makeWishItem("Nowy ekspres przelewowy do kawy") }
       ]
     };
   }
@@ -123,6 +134,7 @@
   }
 
   function render() {
+    if (!Array.isArray(state.wish_items)) state.wish_items = [];
     const today = Core.todayDateStr(tz());
     const parts = Core.partitionTasks(state.tasks, today, tz());
 
@@ -153,6 +165,13 @@
     devBadge.classList.toggle("hidden", openDevCount === 0);
     renderDevList(notes);
 
+    // WISH
+    const wishes = state.wish_items
+      .filter((w) => !w.deleted_at)
+      .sort((a, b) => (b.created_at || "").localeCompare(a.created_at || ""));
+    $("wishCount").textContent = String(wishes.length);
+    renderWishList(wishes);
+
     // History
     const filter = ($("historySearch").value || "").trim().toLowerCase();
     const filteredHist = filter
@@ -162,19 +181,24 @@
     renderHistoryList(filteredHist);
 
     // Views & composer state
-    ["list", "dev", "history"].forEach((v) => {
+    ["list", "dev", "wish", "history"].forEach((v) => {
       const cap = v[0].toUpperCase() + v.slice(1);
       $("view" + cap).classList.toggle("active", currentView === v);
       $("nav" + cap).classList.toggle("active", currentView === v);
     });
-    const showComposer = currentView === "list" || currentView === "dev";
+    const showComposer = currentView === "list" || currentView === "dev" || currentView === "wish";
     $("composerForm").classList.toggle("hidden", !showComposer);
     $("taskChips").classList.toggle("hidden", currentView !== "list");
-    $("composerInput").placeholder = currentView === "dev"
-      ? "Dodaj notatkę / pomysł na rozwój apki..."
-      : "Dodaj zadanie lub +e / +p / +d / @jutro !";
+    if (currentView === "dev") {
+      $("composerInput").placeholder = "Dodaj notatkę / pomysł na rozwój apki...";
+    } else if (currentView === "wish") {
+      $("composerInput").placeholder = "Dodaj marzenie do listy WISH...";
+    } else {
+      $("composerInput").placeholder = "Dodaj zadanie lub +e / +p / +d / +w / @jutro !";
+    }
     const sendBtn = $("composerSubmit");
     sendBtn.classList.toggle("dev-mode", currentView === "dev");
+    sendBtn.classList.toggle("wish-mode", currentView === "wish");
     sendBtn.classList.toggle("priv-mode", currentView === "list" && draftList === "PRIV");
 
     updateChipsUi();
@@ -205,6 +229,11 @@
         }
       }
 
+      const recLabel = !isDone ? Core.formatRecurrenceLabel(task.recurrence) : "";
+      const recHtml = recLabel
+        ? `<span class="rec-badge" title="Powtarzane: ${escapeHtml(recLabel)}">↻</span>`
+        : "";
+
       return `
         <article class="${rowClasses.join(" ")}" data-id="${escapeHtml(task.id)}">
           <button type="button" class="check-btn" data-action="toggle-done" aria-label="Oznacz jako zrobione">${checkSvg()}</button>
@@ -212,6 +241,7 @@
             <div class="task-text"><span class="task-idx">${num}.</span>${escapeHtml(task.text)}</div>
           </div>
           <div class="task-meta">
+            ${recHtml}
             ${badgeHtml}
             <button type="button" class="bell-btn ${task.remind ? "active" : ""}" data-action="toggle-remind" aria-label="Przypomnienie push">${bellSvg()}</button>
             <button type="button" class="more-btn" data-action="edit" aria-label="Edytuj">⋮</button>
@@ -234,7 +264,7 @@
         : `<button type="button" class="dev-chip" data-action="push-issue">→ Issue</button>`;
       return `
         <article class="dev-card ${isDone ? "done" : ""}" data-id="${escapeHtml(note.id)}">
-          <div class="dev-text">${escapeHtml(note.text)}</div>
+          <div class="dev-text" data-action="dev-edit" title="Dotknij, aby edytować">${escapeHtml(note.text)}</div>
           <div class="dev-actions">
             <button type="button" class="dev-chip" data-action="dev-done">${isDone ? "↩ Otwórz" : "✓ Zrobione"}</button>
             ${issueBtn}
@@ -243,6 +273,19 @@
           </div>
         </article>`;
     }).join("");
+  }
+
+  function renderWishList(wishes) {
+    const container = $("wishList");
+    if (!wishes.length) {
+      container.innerHTML = '<div class="empty-state">Pusta lista marzeń. Dodaj pierwsze na dole ekranu.</div>';
+      return;
+    }
+    container.innerHTML = wishes.map((item) => `
+      <article class="wish-card" data-id="${escapeHtml(item.id)}">
+        <div class="wish-text" data-action="wish-edit" title="Dotknij, aby edytować">${escapeHtml(item.text)}</div>
+        <button type="button" class="dev-chip danger" data-action="wish-delete">Usuń</button>
+      </article>`).join("");
   }
 
   function renderHistoryList(items) {
@@ -401,7 +444,56 @@
     }
   }
 
-  // Edit bottom sheet
+  // Recurrence controls in task edit sheet
+  function updateRecControls() {
+    const mode = $("editRecKind").value;
+    const showParam = mode === "monthly_day" || mode === "every_n_weeks" || mode === "every_n_days";
+    $("editRecParamWrap").classList.toggle("hidden", !showParam);
+    const paramEl = $("editRecParam");
+    if (mode === "monthly_day") {
+      $("editRecParamLabel").textContent = "Dzień (1–31)";
+      paramEl.max = "31";
+      if (!paramEl.value || Number(paramEl.value) > 31) paramEl.value = "14";
+    } else if (mode === "every_n_weeks") {
+      $("editRecParamLabel").textContent = "Co ile tygodni";
+      paramEl.max = "52";
+      if (!paramEl.value || Number(paramEl.value) < 1) paramEl.value = "2";
+    } else if (mode === "every_n_days") {
+      $("editRecParamLabel").textContent = "Co ile dni";
+      paramEl.max = "365";
+      if (!paramEl.value || Number(paramEl.value) < 1) paramEl.value = "7";
+    }
+  }
+
+  function buildRecurrenceFromSheet(task) {
+    const mode = $("editRecKind").value;
+    if (mode === "none") return null;
+    const oldRec = Core.normalizeRecurrence(task.recurrence);
+    const seriesKey = oldRec ? oldRec.series_key : `custom-${String(task.id || "task").slice(0, 8)}`;
+    const endDate = oldRec ? oldRec.end_date : null;
+    const rawVal = Math.max(1, Math.trunc(Number($("editRecParam").value) || 1));
+    if (mode === "monthly_day") {
+      return { series_key: seriesKey, kind: "monthly_day", day: Math.min(31, rawVal), end_date: endDate };
+    }
+    if (mode === "monthly_last_day") {
+      return { series_key: seriesKey, kind: "monthly_last_day", end_date: endDate };
+    }
+    if (mode === "weekly") {
+      return { series_key: seriesKey, kind: "every_n_weeks", interval: 1, end_date: endDate };
+    }
+    if (mode === "biweekly") {
+      return { series_key: seriesKey, kind: "every_n_weeks", interval: 2, end_date: endDate };
+    }
+    if (mode === "every_n_weeks") {
+      return { series_key: seriesKey, kind: "every_n_weeks", interval: Math.min(52, rawVal), end_date: endDate };
+    }
+    if (mode === "every_n_days") {
+      return { series_key: seriesKey, kind: "every_n_days", interval: Math.min(365, rawVal), end_date: endDate };
+    }
+    return null;
+  }
+
+  // Edit bottom sheet (tasks)
   function openEditSheet(taskId) {
     const task = state.tasks.find((t) => t.id === taskId && !t.deleted_at);
     if (!task) return;
@@ -410,6 +502,28 @@
     $("editList").value = task.list;
     $("editDeadline").value = task.deadline || "";
     $("editRemind").checked = Boolean(task.remind);
+
+    const rec = Core.normalizeRecurrence(task.recurrence);
+    $("editRecParam").value = "14";
+    if (!rec) {
+      $("editRecKind").value = "none";
+    } else if (rec.kind === "monthly_day") {
+      $("editRecKind").value = "monthly_day";
+      $("editRecParam").value = String(rec.day);
+    } else if (rec.kind === "monthly_last_day") {
+      $("editRecKind").value = "monthly_last_day";
+    } else if (rec.kind === "every_n_weeks" && rec.interval === 1) {
+      $("editRecKind").value = "weekly";
+    } else if (rec.kind === "every_n_weeks" && rec.interval === 2) {
+      $("editRecKind").value = "biweekly";
+    } else if (rec.kind === "every_n_weeks") {
+      $("editRecKind").value = "every_n_weeks";
+      $("editRecParam").value = String(rec.interval);
+    } else if (rec.kind === "every_n_days") {
+      $("editRecKind").value = "every_n_days";
+      $("editRecParam").value = String(rec.interval);
+    }
+    updateRecControls();
     $("editOverlay").classList.remove("hidden");
   }
 
@@ -418,11 +532,28 @@
     $("editOverlay").classList.add("hidden");
   }
 
+  // Edit bottom sheet (DEV note / WISH item)
+  function openNoteEditSheet(kind, id) {
+    const list = kind === "wish" ? state.wish_items : state.dev_notes;
+    const item = list.find((x) => x.id === id && !x.deleted_at);
+    if (!item) return;
+    editingNoteTarget = { kind, id };
+    $("noteEditTitle").textContent = kind === "wish" ? "Edytuj marzenie (WISH)" : "Edytuj notatkę DEV";
+    $("noteEditText").value = item.text;
+    $("noteEditOverlay").classList.remove("hidden");
+    setTimeout(() => $("noteEditText").focus(), 40);
+  }
+
+  function closeNoteEditSheet() {
+    editingNoteTarget = null;
+    $("noteEditOverlay").classList.add("hidden");
+  }
+
   function openSettings() {
     $("cfgToken").value = config.token;
     $("cfgGistId").value = config.gistId;
     $("cfgRepo").value = config.repo || DEFAULT_REPO;
-    $("cfgRemindHours").value = ((state.settings && state.settings.remind_hours) || ["09:05", "18:05"]).join(", ");
+    $("cfgRemindHours").value = ((state.settings && state.settings.remind_hours) || ["09:05", "21:05"]).join(", ");
     $("cfgTimezone").value = tz();
     $("settingsOverlay").classList.remove("hidden");
   }
@@ -439,6 +570,7 @@
     });
     $("btnSettings").addEventListener("click", openSettings);
     $("btnDemoConnect").addEventListener("click", openSettings);
+    $("editRecKind").addEventListener("change", updateRecControls);
 
     document.querySelectorAll(".nav-btn").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -483,6 +615,15 @@
         commitChange();
         return;
       }
+      if (currentView === "wish") {
+        const cleaned = raw.trim().replace(/^(?:\+w|wish\+|\+|dodaj)\s+/i, "");
+        if (cleaned) {
+          state.wish_items.push(Core.makeWishItem(Core.capitalizeFirst(cleaned)));
+        }
+        $("composerInput").value = "";
+        commitChange();
+        return;
+      }
       const today = Core.todayDateStr(tz());
       const parsed = Core.parseCommand(raw, today);
       $("composerInput").value = "";
@@ -491,7 +632,7 @@
         showToast(parsed.args.message);
         return;
       }
-      if (parsed.action === "history" || parsed.action === "dev" || parsed.action === "list") {
+      if (parsed.action === "history" || parsed.action === "dev" || parsed.action === "wish" || parsed.action === "list") {
         currentView = parsed.action;
         render();
         return;
@@ -503,6 +644,12 @@
       if (parsed.action === "add_dev") {
         state.dev_notes.push(Core.makeDevNote(parsed.args.text));
         currentView = "dev";
+        commitChange();
+        return;
+      }
+      if (parsed.action === "add_wish") {
+        state.wish_items.push(Core.makeWishItem(parsed.args.text));
+        currentView = "wish";
         commitChange();
         return;
       }
@@ -567,7 +714,7 @@
     $("epamList").addEventListener("click", handleTaskClick);
     $("privList").addEventListener("click", handleTaskClick);
 
-    // DEV list actions
+    // DEV list actions (click text to edit — Issue #6)
     $("devList").addEventListener("click", (e) => {
       const btn = e.target.closest("[data-action]");
       if (!btn) return;
@@ -576,7 +723,9 @@
       const note = state.dev_notes.find((n) => n.id === card.dataset.id);
       if (!note) return;
       const act = btn.dataset.action;
-      if (act === "dev-done") {
+      if (act === "dev-edit") {
+        openNoteEditSheet("dev", note.id);
+      } else if (act === "dev-done") {
         const now = Core.utcNowIso();
         note.done_at = note.done_at ? null : now;
         note.updated_at = now;
@@ -588,6 +737,25 @@
         commitChange();
       } else if (act === "push-issue") {
         pushNoteToIssue(note);
+      }
+    });
+
+    // WISH list actions (Issue #5)
+    $("wishList").addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-action]");
+      if (!btn) return;
+      const card = btn.closest("[data-id]");
+      if (!card) return;
+      const item = state.wish_items.find((w) => w.id === card.dataset.id);
+      if (!item) return;
+      const act = btn.dataset.action;
+      if (act === "wish-edit") {
+        openNoteEditSheet("wish", item.id);
+      } else if (act === "wish-delete") {
+        const now = Core.utcNowIso();
+        item.deleted_at = now;
+        item.updated_at = now;
+        commitChange();
       }
     });
 
@@ -606,7 +774,7 @@
       commitChange();
     });
 
-    // Edit sheet buttons
+    // Task edit sheet buttons
     $("btnEditCancel").addEventListener("click", closeEditSheet);
     $("editOverlay").addEventListener("click", (e) => { if (e.target === $("editOverlay")) closeEditSheet(); });
     $("btnClearDeadline").addEventListener("click", () => { $("editDeadline").value = ""; });
@@ -650,8 +818,39 @@
       task.text = txt;
       task.deadline = Core.normalizeDeadline($("editDeadline").value);
       task.remind = $("editRemind").checked;
+      const rec = buildRecurrenceFromSheet(task);
+      if (rec) task.recurrence = rec;
+      else delete task.recurrence;
       task.updated_at = Core.utcNowIso();
+      if (task.done_at && task.recurrence) Core.ensureRecurringSeries(state);
       closeEditSheet();
+      commitChange();
+    });
+
+    // Note / WISH edit sheet buttons
+    $("btnNoteEditCancel").addEventListener("click", closeNoteEditSheet);
+    $("noteEditOverlay").addEventListener("click", (e) => { if (e.target === $("noteEditOverlay")) closeNoteEditSheet(); });
+    $("btnNoteEditDelete").addEventListener("click", () => {
+      if (!editingNoteTarget) return;
+      const list = editingNoteTarget.kind === "wish" ? state.wish_items : state.dev_notes;
+      const item = list.find((x) => x.id === editingNoteTarget.id);
+      if (!item) return;
+      const now = Core.utcNowIso();
+      item.deleted_at = now;
+      item.updated_at = now;
+      closeNoteEditSheet();
+      commitChange();
+    });
+    $("btnNoteEditSave").addEventListener("click", () => {
+      if (!editingNoteTarget) return;
+      const list = editingNoteTarget.kind === "wish" ? state.wish_items : state.dev_notes;
+      const item = list.find((x) => x.id === editingNoteTarget.id);
+      if (!item) return;
+      const txt = Core.capitalizeFirst($("noteEditText").value);
+      if (!txt) { showToast("Treść nie może być pusta"); return; }
+      item.text = txt;
+      item.updated_at = Core.utcNowIso();
+      closeNoteEditSheet();
       commitChange();
     });
 

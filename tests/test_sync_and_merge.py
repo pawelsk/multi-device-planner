@@ -148,6 +148,43 @@ class TestSyncAndMerge(unittest.TestCase):
         self.assertFalse(is_newer_version("v3.0.0", "3.0.0"))
         self.assertEqual(normalize_remind_hours("18:05, 9:05, bad, 09:05"), ["09:05", "18:05"])
 
+    def test_wish_items_merge_and_remind_migration(self):
+        from desktop.models import make_wish_item, normalize_settings
+
+        now = datetime(2027, 1, 2, 12, 0, tzinfo=timezone.utc)
+        w1 = make_wish_item("Stare marzenie")
+        w1["id"] = "w1"
+        w1["updated_at"] = "2027-01-01T10:00:00Z"
+        w1_new = dict(w1, text="Nowe marzenie", updated_at="2027-01-01T12:00:00Z")
+        w2 = make_wish_item("Do usunięcia")
+        w2["id"] = "w2"
+        w2["updated_at"] = "2027-01-01T10:00:00Z"
+        w2_del = dict(w2, deleted_at="2027-01-01T11:00:00Z", updated_at="2027-01-01T11:00:00Z")
+
+        merged = merge_states(
+            {"wish_items": [w1, w2_del]},
+            {"wish_items": [w1_new, w2]},
+            now_utc=now,
+        )
+        by_id = {w["id"]: w for w in merged["wish_items"]}
+        self.assertEqual(by_id["w1"]["text"], "Nowe marzenie")
+        self.assertIsNotNone(by_id["w2"]["deleted_at"])
+
+        # Legacy 18:05 default migrates to 21:05 when unset or before cutoff
+        self.assertEqual(
+            normalize_settings({"remind_hours": ["09:05", "18:05"], "settings_updated_at": None})["remind_hours"],
+            ["09:05", "21:05"],
+        )
+        self.assertEqual(
+            normalize_settings({"remind_hours": ["09:05", "18:05"], "settings_updated_at": "2027-01-01T15:00:00Z"})["remind_hours"],
+            ["09:05", "21:05"],
+        )
+        # Explicit choice made after cutoff is respected
+        self.assertEqual(
+            normalize_settings({"remind_hours": ["09:05", "18:05"], "settings_updated_at": "2027-01-01T20:00:00Z"})["remind_hours"],
+            ["09:05", "18:05"],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
