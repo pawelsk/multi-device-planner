@@ -62,6 +62,7 @@ from .sync import (
     DEFAULT_REPO,
     AppConfig,
     ReleaseUpdater,
+    build_clean_subprocess_env,
     get_app_dir,
     load_config,
     save_config,
@@ -831,13 +832,36 @@ class TaskOrganizerWindow(QWidget):
             bat_path = exe_path.parent / "_apply_update.bat"
             bat_content = (
                 "@echo off\n"
-                "timeout /t 2 /nobreak >nul\n"
-                f'move /Y "{new_exe}" "{exe_path}" >nul\n'
+                "setlocal\n"
+                "set \"PYINSTALLER_RESET_ENVIRONMENT=1\"\n"
+                "set \"_MEIPASS2=\"\n"
+                "set \"_PYI_ARCHIVE_FILE=\"\n"
+                "set \"_PYI_APPLICATION_HOME_DIR=\"\n"
+                "set \"_PYI_PARENT_PROCESS_LEVEL=\"\n"
+                "set \"_PYI_SPLASH_IPC=\"\n"
+                "set /a TRIES=0\n"
+                ":wait_move\n"
+                "timeout /t 1 /nobreak >nul\n"
+                f'move /Y "{new_exe}" "{exe_path}" >nul 2>&1\n'
+                "if errorlevel 1 (\n"
+                "  set /a TRIES+=1\n"
+                "  if %TRIES% LSS 12 goto wait_move\n"
+                ")\n"
                 f'start "" "{exe_path}"\n'
                 'del "%~f0"\n'
             )
             bat_path.write_text(bat_content, encoding="utf-8")
-            subprocess.Popen(["cmd", "/c", str(bat_path)], cwd=str(exe_path.parent))
+            creationflags = (
+                getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                | getattr(subprocess, "DETACHED_PROCESS", 0)
+            )
+            subprocess.Popen(
+                ["cmd", "/c", str(bat_path)],
+                cwd=str(exe_path.parent),
+                env=build_clean_subprocess_env(),
+                creationflags=creationflags,
+                close_fds=True,
+            )
             self.force_quit()
         except Exception as exc:
             self._show_feedback(f"Błąd aktualizacji: {exc}", error=True)

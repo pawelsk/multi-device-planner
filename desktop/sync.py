@@ -322,3 +322,39 @@ class ReleaseUpdater:
 
 def get_default_timezone() -> str:
     return DEFAULT_TIMEZONE
+
+
+def build_clean_subprocess_env(
+    environ: dict[str, str] | None = None,
+    meipass: str | None = None,
+) -> dict[str, str]:
+    """Strip PyInstaller internal env vars and _MEIPASS PATH entries when spawning a restarted exe.
+
+    Sets PYINSTALLER_RESET_ENVIRONMENT=1 per PyInstaller 6 documentation so a restarted
+    --onefile executable unpacks into its own fresh temporary directory instead of reusing
+    the dying parent process's _MEI* folder.
+    """
+    source = dict(os.environ if environ is None else environ)
+    cleaned: dict[str, str] = {}
+    for key, val in source.items():
+        upper = key.upper()
+        if upper == "_MEIPASS2" or upper.startswith("_PYI_"):
+            continue
+        cleaned[key] = val
+
+    mei_dir = str(meipass if meipass is not None else getattr(sys, "_MEIPASS", "") or "").strip()
+    if mei_dir:
+        mei_norm = os.path.normcase(os.path.normpath(mei_dir))
+        for path_key in ("PATH", "Path"):
+            if path_key in cleaned:
+                kept = []
+                for entry in cleaned[path_key].split(os.pathsep):
+                    if not entry:
+                        continue
+                    if os.path.normcase(os.path.normpath(entry)) == mei_norm:
+                        continue
+                    kept.append(entry)
+                cleaned[path_key] = os.pathsep.join(kept)
+
+    cleaned["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+    return cleaned

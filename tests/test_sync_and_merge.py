@@ -10,6 +10,7 @@ from desktop.sync import (
     AppConfig,
     GistClient,
     GitHubIssuesClient,
+    build_clean_subprocess_env,
     is_newer_version,
     load_config,
     save_config,
@@ -17,6 +18,28 @@ from desktop.sync import (
 
 
 class TestSyncAndMerge(unittest.TestCase):
+    def test_clean_subprocess_env_for_pyinstaller_restart(self):
+        import os
+
+        mei = "/tmp/_MEI12345"
+        sample_env = {
+            "PATH": os.pathsep.join([mei, "/usr/bin"]),
+            "_MEIPASS2": mei,
+            "_PYI_ARCHIVE_FILE": "/app/TaskOrganizer.exe",
+            "_PYI_PARENT_PROCESS_LEVEL": "1",
+            "_PYI_APPLICATION_HOME_DIR": mei,
+            "KEEP_ME": "yes",
+        }
+        cleaned = build_clean_subprocess_env(environ=sample_env, meipass=mei)
+        self.assertEqual(cleaned["PYINSTALLER_RESET_ENVIRONMENT"], "1")
+        self.assertEqual(cleaned["KEEP_ME"], "yes")
+        self.assertNotIn("_MEIPASS2", cleaned)
+        self.assertNotIn("_PYI_ARCHIVE_FILE", cleaned)
+        self.assertNotIn("_PYI_PARENT_PROCESS_LEVEL", cleaned)
+        self.assertNotIn("_PYI_APPLICATION_HOME_DIR", cleaned)
+        self.assertNotIn(mei, cleaned["PATH"].split(os.pathsep))
+        self.assertIn("/usr/bin", cleaned["PATH"].split(os.pathsep))
+
     def test_config_roundtrip_preserves_extra_keys(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "config.json"
