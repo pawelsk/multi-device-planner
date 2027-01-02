@@ -208,3 +208,48 @@ test("v3.4.0: WISH flags/filters (#17), dev issue_state merge (#16), and deadlin
   Core.handleRecurringToggleDone(st, t1, "2027-01-02T10:04:00Z");
   assert.ok(st.tasks.find((t) => t.id === "recurring-custom-rec-dl-1-2027-01-08"));
 });
+
+test("v3.5.0: WISH done_at merge, monthly history grouping, Warsaw midnight rollover, and share text (#21)", () => {
+  const legacy = Core.normalizeWishItem({ id: "wl", text: "Stare", done_at: "2026-12-20T10:00:00Z" });
+  assert.equal(legacy.done_at, "2026-12-20T10:00:00Z");
+  assert.equal(legacy.updated_at, "2026-12-20T10:00:00Z");
+
+  const merged = Core.mergeStates(
+    { wish_items: [{ id: "wt", text: "Rower", flags: ["P"], created_at: "2027-01-01T08:00:00Z", updated_at: "2027-01-02T09:00:00Z", done_at: null, deleted_at: null }] },
+    { wish_items: [{ id: "wt", text: "Rower", flags: ["P"], created_at: "2027-01-01T08:00:00Z", updated_at: "2027-01-02T10:00:00Z", done_at: "2027-01-02T10:00:00Z", deleted_at: null }] },
+    Date.parse("2027-01-02T12:00:00Z")
+  );
+  assert.equal(merged.wish_items[0].done_at, "2027-01-02T10:00:00Z");
+
+  assert.equal(Core.formatMonthLabel("2027-01"), "Styczeń 2027");
+  assert.equal(Core.formatMonthLabel("2026-12"), "Grudzień 2026");
+  assert.equal(Core.formatMonthLabel("bad"), "bad");
+
+  const items = [
+    { id: "a1", text: "Książka", flags: ["P"], created_at: "2027-01-01T08:00:00Z", updated_at: "2027-01-01T08:00:00Z", done_at: null, deleted_at: null },
+    { id: "d-dec", text: "Grudniowe", flags: ["M"], created_at: "2026-12-01T08:00:00Z", updated_at: "2026-12-15T12:00:00Z", done_at: "2026-12-15T12:00:00Z", deleted_at: null },
+    { id: "del", text: "Usunięte", flags: ["P"], created_at: "2027-01-01T08:00:00Z", updated_at: "2027-01-01T09:00:00Z", done_at: null, deleted_at: "2027-01-01T09:00:00Z" },
+    { id: "a2", text: "Wyjazd", flags: ["P", "M"], created_at: "2027-01-02T08:00:00Z", updated_at: "2027-01-02T08:00:00Z", done_at: null, deleted_at: null },
+    { id: "d-jan", text: "Nocne marzenie", flags: ["P", "M"], created_at: "2026-12-10T08:00:00Z", updated_at: "2027-01-01T23:30:00Z", done_at: "2027-01-01T23:30:00Z", deleted_at: null }
+  ];
+
+  const jan2 = Core.partitionWishes(items, "2027-01-02", "Europe/Warsaw");
+  assert.deepEqual(jan2.active_only.map((w) => w.id), ["a2", "a1"]);
+  assert.deepEqual(jan2.done_today.map((w) => w.id), ["d-jan"]);
+  assert.deepEqual(jan2.active_view.map((w) => w.id), ["a2", "a1", "d-jan"]);
+  assert.deepEqual(jan2.history_by_month.map(([ym]) => ym), ["2027-01", "2026-12"]);
+
+  const jan3 = Core.partitionWishes(items, "2027-01-03", "Europe/Warsaw");
+  assert.deepEqual(jan3.done_today.map((w) => w.id), []);
+  assert.deepEqual(jan3.active_view.map((w) => w.id), ["a2", "a1"]);
+
+  assert.equal(
+    Core.formatWishShareText(items, ["P"], "or", false, "2027-01-02", "Europe/Warsaw"),
+    "WISH (P) — 02.01.2027 (2)\n☐ Wyjazd [P/M]\n☐ Książka [P]"
+  );
+  assert.equal(
+    Core.formatWishShareText(items, ["P", "M"], "and", true, "2027-01-02", "Europe/Warsaw"),
+    "WISH (P + M) — 02.01.2027 (2)\n☐ Wyjazd [P/M]\n☑ Nocne marzenie [P/M]"
+  );
+});
+

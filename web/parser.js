@@ -447,24 +447,93 @@
     return filt.some((f) => itemFlags.has(f));
   }
 
+  const POLISH_MONTH_NAMES = {
+    1: "Styczeń", 2: "Luty", 3: "Marzec", 4: "Kwiecień",
+    5: "Maj", 6: "Czerwiec", 7: "Lipiec", 8: "Sierpień",
+    9: "Wrzesień", 10: "Październik", 11: "Listopad", 12: "Grudzień"
+  };
+
+  function formatMonthLabel(ym) {
+    const parts = String(ym || "").split("-");
+    if (parts.length === 2 && /^\d{4}$/.test(parts[0]) && /^\d{2}$/.test(parts[1])) {
+      const name = POLISH_MONTH_NAMES[Number(parts[1])];
+      if (name) return `${name} ${parts[0]}`;
+    }
+    return ym || "—";
+  }
+
+  function partitionWishes(wishes, todayStr, tzName) {
+    const ref = todayStr || todayDateStr(tzName);
+    const activeOnly = [];
+    const doneToday = [];
+    const history = [];
+    for (const item of wishes || []) {
+      if (!item || item.deleted_at) continue;
+      if (!item.done_at) {
+        activeOnly.push(item);
+      } else {
+        history.push(item);
+        if (isoToLocalDateStr(item.done_at, tzName) === ref) doneToday.push(item);
+      }
+    }
+    activeOnly.sort((a, b) => (b.created_at || "").localeCompare(a.created_at || "") || (b.id || "").localeCompare(a.id || ""));
+    doneToday.sort((a, b) => (a.done_at || "").localeCompare(b.done_at || "") || (a.id || "").localeCompare(b.id || ""));
+    history.sort((a, b) => compareTs(b.done_at, a.done_at));
+
+    const byMonth = new Map();
+    for (const item of history) {
+      const ds = isoToLocalDateStr(item.done_at, tzName) || "0000-00-00";
+      const ym = ds.slice(0, 7);
+      if (!byMonth.has(ym)) byMonth.set(ym, []);
+      byMonth.get(ym).push(item);
+    }
+    const historyByMonth = Array.from(byMonth.entries()).sort((a, b) => b[0].localeCompare(a[0]));
+    return {
+      active_only: activeOnly,
+      done_today: doneToday,
+      active_view: activeOnly.concat(doneToday),
+      history,
+      history_by_month: historyByMonth
+    };
+  }
+
+  function formatWishShareText(wishes, selectedFlags, mode, includeDone, todayStr, tzName) {
+    const ref = todayStr || todayDateStr(tzName);
+    const ddmmyyyy = DATE_RE.test(ref) ? `${ref.slice(8, 10)}.${ref.slice(5, 7)}.${ref.slice(0, 4)}` : ref;
+    const filt = normalizeWishFlags(selectedFlags ? Array.from(selectedFlags) : []);
+    const scope = filt.length ? filt.join(mode === "and" ? " + " : ", ") : "Wszystkie";
+    const wParts = partitionWishes(wishes || [], ref, tzName);
+    const base = includeDone ? wParts.active_only.concat(wParts.history) : wParts.active_only;
+    const visible = base.filter((w) => matchesWishFilter(w, filt, mode));
+    const lines = [`WISH (${scope}) — ${ddmmyyyy} (${visible.length})`];
+    for (const w of visible) {
+      const mark = w.done_at ? "☑" : "☐";
+      const fl = normalizeWishFlags(w.flags);
+      const suffix = fl.length ? ` [${fl.join("/")}]` : "";
+      lines.push(`${mark} ${w.text || ""}${suffix}`);
+    }
+    return lines.join("\n");
+  }
+
   function normalizeWishItem(raw) {
     const now = utcNowIso();
     if (typeof raw === "string") {
       const text = raw.trim();
       if (!text) return null;
-      return { id: uuid(), text, flags: [], created_at: now, updated_at: now, deleted_at: null };
+      return { id: uuid(), text, flags: [], created_at: now, updated_at: now, done_at: null, deleted_at: null };
     }
     if (!raw || typeof raw !== "object") return null;
     const text = String(raw.text || "").trim();
     if (!text && !raw.deleted_at) return null;
     const createdAt = String(raw.created_at || now).trim() || now;
-    const updatedAt = String(raw.updated_at || createdAt).trim() || createdAt;
+    const updatedAt = String(raw.updated_at || raw.done_at || createdAt).trim() || createdAt;
     return {
       id: String(raw.id || uuid()),
       text,
       flags: normalizeWishFlags(raw.flags),
       created_at: createdAt,
       updated_at: updatedAt,
+      done_at: raw.done_at ? String(raw.done_at).trim() : null,
       deleted_at: raw.deleted_at ? String(raw.deleted_at).trim() : null
     };
   }
@@ -920,6 +989,7 @@
       flags: normalizeWishFlags(flags || []),
       created_at: now,
       updated_at: now,
+      done_at: null,
       deleted_at: null
     };
   }
@@ -981,6 +1051,7 @@
     DEFAULT_RECURRING_SERIES,
     VALID_RECURRENCE_KINDS,
     WISH_FLAGS,
+    POLISH_MONTH_NAMES,
     utcNowIso,
     todayDateStr,
     isoToLocalDateStr,
@@ -992,6 +1063,9 @@
     normalizeWishFlags,
     extractWishFlagsFromText,
     matchesWishFilter,
+    formatMonthLabel,
+    partitionWishes,
+    formatWishShareText,
     formatRecurrenceLabel,
     getSeriesKey,
     nextRecurrenceDate,

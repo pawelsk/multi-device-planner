@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
     QDialogButtonBox,
+    QFileDialog,
     QFormLayout,
     QFrame,
     QHBoxLayout,
@@ -48,8 +49,11 @@ from .models import (
     empty_state,
     ensure_recurring_series,
     extract_wish_flags_from_text,
+    format_month_label,
     format_recurrence_label,
+    format_wish_share_text,
     handle_recurring_toggle_done,
+    iso_to_local_date,
     make_dev_note,
     make_task,
     make_wish_item,
@@ -59,6 +63,7 @@ from .models import (
     normalize_recurrence,
     normalize_remind_hours,
     normalize_wish_flags,
+    partition_wishes,
     today_in_tz,
     utc_now_iso,
 )
@@ -983,6 +988,9 @@ class TaskOrganizerWindow(QWidget):
         self._wish_filter_flags: set[str] = set()
         self._wish_filter_mode = "or"  # or | and
         self._draft_wish_flags: set[str] = set()
+        self._wish_tab = "active"  # active | history | share
+        self._wish_history_month = "ALL"
+        self._wish_share_include_done = False
 
         self._setup_window()
         self._build_ui()
@@ -1854,11 +1862,210 @@ class TaskOrganizerWindow(QWidget):
                 self._commit_mutation()
                 return
 
+    def _toggle_wish_done(self, wid: str) -> None:
+        for item in self.state.setdefault("wish_items", []):
+            if item["id"] == wid:
+                now = utc_now_iso()
+                item["done_at"] = None if item.get("done_at") else now
+                item["updated_at"] = now
+                self._commit_mutation()
+                return
+
+    def _set_wish_tab(self, tab: str) -> None:
+        self._wish_tab = tab
+        self.render_current_view()
+
+    def _set_wish_history_month(self, ym: str) -> None:
+        self._wish_history_month = ym
+        self.render_current_view()
+
+    def _toggle_wish_share_include_done(self, checked: bool) -> None:
+        self._wish_share_include_done = bool(checked)
+        self.render_current_view()
+
+    def _filtered_share_wishes(self) -> list[dict[str, Any]]:
+        w_parts = partition_wishes(self.state.setdefault("wish_items", []), tz_name=self._tz())
+        base = w_parts["active_only"] + w_parts["history"] if self._wish_share_include_done else w_parts["active_only"]
+        return [w for w in base if matches_wish_filter(w, self._wish_filter_flags, self._wish_filter_mode)]
+
+    def _wish_scope_label(self) -> str:
+        filt = normalize_wish_flags(list(self._wish_filter_flags))
+        if not filt:
+            return "Wszystkie"
+        return (" + " if self._wish_filter_mode == "and" else ", ").join(filt)
+
+    def _build_wish_share_card(
+        self,
+        items: list[dict[str, Any]],
+        page_idx: int = 1,
+        total_pages: int = 1,
+        fixed_width: int | None = None,
+        total_count: int | None = None,
+    ) -> QFrame:
+        card = QFrame()
+        card.setStyleSheet(
+            f"QFrame {{ background: #14171c; border: 1px solid #3b4450; border-radius: 7px; }}"
+        )
+        if fixed_width is not None:
+            card.setFixedWidth(fixed_width)
+        vl = QVBoxLayout(card)
+        vl.setContentsMargins(9, 7, 9, 7)
+        vl.setSpacing(2)
+
+        today_lbl = today_in_tz(self._tz()).strftime("%d.%m.%Y")
+        shown_total = len(items) if total_count is None else total_count
+        page_suffix = f" · str. {page_idx}/{total_pages}" if total_pages > 1 else ""
+        hdr_row = QHBoxLayout()
+        hdr_lbl = QLabel(f"WISH · {self._wish_scope_label()} ({shown_total}){page_suffix}")
+        hdr_lbl.setStyleSheet(f"color: {WISH_ACCENT}; font-size: 10px; font-weight: 700; border: none; background: transparent;")
+        date_lbl = QLabel(today_lbl)
+        date_lbl.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 9.5px; border: none; background: transparent;")
+        hdr_row.addWidget(hdr_lbl, 1)
+        hdr_row.addWidget(date_lbl, 0)
+        vl.addLayout(hdr_row)
+
+        sep = QFrame()
+        sep.setFrameShape(QFrame.Shape.HLine)
+        sep.setStyleSheet(f"background: {BORDER_SUBTLE}; max-height: 1px; border: none;")
+        vl.addWidget(sep)
+
+        for item in items:
+            is_done = bool(item.get("done_at"))
+            row_hl = QHBoxLayout()
+            row_hl.setContentsMargins(0, 1, 0, 1)
+            row_hl.setSpacing(5)
+
+            box_lbl = QLabel("☑" if is_done else "☐")
+            box_lbl.setFixedWidth(13)
+            box_lbl.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+            box_lbl.setStyleSheet(
+                f"color: {DONE_COLOR if is_done else TEXT_MUTED}; font-size: 10.5px; border: none; background: transparent;"
+            )
+            row_hl.addWidget(box_lbl, 0)
+
+            txt_lbl = QLabel(item["text"])
+            txt_lbl.setTextFormat(Qt.TextFormat.PlainText)
+            txt_lbl.setWordWrap(True)
+            txt_lbl.setStyleSheet(
+                f"color: {DONE_COLOR if is_done else TEXT_PRIMARY}; font-size: 10.5px; border: none; background: transparent;"
+                + (" text-decoration: line-through;" if is_done else "")
+            )
+            row_hl.addWidget(txt_lbl, 1)
+
+            fl = normalize_wish_flags(item.get("flags"))
+            if fl:
+                parts_html = " ".join(
+                    f"<span style='color:{WISH_FLAG_COLORS.get(f, WISH_ACCENT)};font-weight:700'>{f}</span>"
+                    for f in fl
+                )
+                fl_lbl = QLabel(parts_html)
+                fl_lbl.setTextFormat(Qt.TextFormat.RichText)
+                fl_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignTop)
+                fl_lbl.setStyleSheet("font-size: 9.5px; border: none; background: transparent;")
+                row_hl.addWidget(fl_lbl, 0)
+
+            vl.addLayout(row_hl)
+
+        if not items:
+            empty = QLabel("Brak marzeń pasujących do filtra.")
+            empty.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 10px; border: none; background: transparent; padding: 4px 0;")
+            vl.addWidget(empty)
+        return card
+
+    def _copy_wish_share_text(self) -> None:
+        text = format_wish_share_text(
+            self.state.setdefault("wish_items", []),
+            selected_flags=self._wish_filter_flags,
+            mode=self._wish_filter_mode,
+            include_done=self._wish_share_include_done,
+            today=today_in_tz(self._tz()),
+            tz_name=self._tz(),
+        )
+        cb = QApplication.clipboard()
+        if cb is not None:
+            cb.setText(text)
+            self._show_feedback("Skopiowano listę WISH jako tekst")
+
+    def _copy_wish_share_image(self) -> None:
+        items = self._filtered_share_wishes()
+        if not items:
+            self._show_feedback("Brak marzeń do skopiowania", error=True)
+            return
+        card = self._build_wish_share_card(items, fixed_width=360, total_count=len(items))
+        card.ensurePolished()
+        if card.layout() is not None:
+            card.layout().activate()
+        card.resize(360, max(card.sizeHint().height(), card.minimumSizeHint().height()))
+        pix = card.grab()
+        cb = QApplication.clipboard()
+        if cb is not None and not pix.isNull():
+            cb.setPixmap(pix)
+            self._show_feedback("Skopiowano obraz WISH do schowka (Ctrl+V)")
+
+    def _save_wish_share_pngs(self) -> None:
+        items = self._filtered_share_wishes()
+        if not items:
+            self._show_feedback("Brak marzeń do zapisania", error=True)
+            return
+        slug = "-".join(normalize_wish_flags(list(self._wish_filter_flags))) or "all"
+        default_name = f"wish-{slug}-{today_in_tz(self._tz()).isoformat()}.png"
+        path_str, _ = QFileDialog.getSaveFileName(None, "Zapisz kompaktową listę WISH (PNG)", default_name, "PNG (*.png)")
+        if not path_str:
+            return
+        out_path = Path(path_str)
+        if out_path.suffix.lower() != ".png":
+            out_path = out_path.with_suffix(".png")
+        page_size = 24
+        pages = [items[i : i + page_size] for i in range(0, len(items), page_size)]
+        saved_count = 0
+        for idx, chunk in enumerate(pages, start=1):
+            card = self._build_wish_share_card(
+                chunk,
+                page_idx=idx,
+                total_pages=len(pages),
+                fixed_width=400,
+                total_count=len(items),
+            )
+            card.ensurePolished()
+            if card.layout() is not None:
+                card.layout().activate()
+            card.resize(400, max(card.sizeHint().height(), card.minimumSizeHint().height()))
+            pix = card.grab()
+            target = out_path if len(pages) == 1 else out_path.with_name(f"{out_path.stem}-{idx}.png")
+            if pix.save(str(target), "PNG"):
+                saved_count += 1
+        self._show_feedback(f"Zapisano {saved_count} plik(i) PNG")
+
     def _render_wish_view(self) -> None:
         _clear_layout(self.aux_layout)
+        w_parts = partition_wishes(self.state.setdefault("wish_items", []), tz_name=self._tz())
         hdr = QLabel("LISTA MARZEŃ (WISH)")
         hdr.setStyleSheet(f"color: {WISH_ACCENT}; font-size: 10px; font-weight: 700; letter-spacing: 1px;")
         self.aux_layout.addWidget(hdr)
+
+        # Sub-tabs: Aktywne / Historia / Kompakt (Issue #21)
+        tab_row = QHBoxLayout()
+        tab_row.setSpacing(4)
+        hist_count = len([w for w in w_parts["history"] if matches_wish_filter(w, self._wish_filter_flags, self._wish_filter_mode)])
+        act_count = len([w for w in w_parts["active_only"] if matches_wish_filter(w, self._wish_filter_flags, self._wish_filter_mode)])
+        for tkey, tlabel in (
+            ("active", f"Aktywne ({act_count})"),
+            ("history", f"Historia ({hist_count})"),
+            ("share", "Kompakt / Share"),
+        ):
+            is_cur = self._wish_tab == tkey
+            tb = QPushButton(tlabel)
+            tb.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            tb.setCursor(Qt.CursorShape.PointingHandCursor)
+            tb.setStyleSheet(
+                f"QPushButton {{ background: {'rgba(227, 179, 65, 0.16)' if is_cur else BG_PANEL}; "
+                f"color: {WISH_ACCENT if is_cur else TEXT_MUTED}; "
+                f"border: 1px solid {WISH_ACCENT if is_cur else BORDER_SUBTLE}; "
+                "border-radius: 5px; padding: 3px 6px; font-size: 10px; font-weight: 700; }}"
+            )
+            tb.clicked.connect(lambda _=False, k=tkey: self._set_wish_tab(k))
+            tab_row.addWidget(tb, 1)
+        self.aux_layout.addLayout(tab_row)
 
         # Compact filter bar for P/M/S/G + LUB/I mode (Issue #17)
         filter_row = QHBoxLayout()
@@ -1901,20 +2108,126 @@ class TaskOrganizerWindow(QWidget):
         filter_row.addStretch(1)
         self.aux_layout.addLayout(filter_row)
 
-        all_wishes = [w for w in self.state.setdefault("wish_items", []) if not w.get("deleted_at")]
-        all_wishes.sort(key=lambda w: w.get("created_at") or "", reverse=True)
+        if self._wish_tab == "share":
+            tools = QHBoxLayout()
+            tools.setSpacing(4)
+            inc_cb = QCheckBox("Zrealizowane")
+            inc_cb.setChecked(self._wish_share_include_done)
+            inc_cb.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 10px;")
+            inc_cb.toggled.connect(self._toggle_wish_share_include_done)
+            tools.addWidget(inc_cb)
+            tools.addStretch(1)
+            tools.addWidget(self._small_btn("Tekst", self._copy_wish_share_text))
+            tools.addWidget(self._small_btn("Kopiuj PNG", self._copy_wish_share_image))
+            tools.addWidget(self._small_btn("Zapisz PNG", self._save_wish_share_pngs))
+            self.aux_layout.addLayout(tools)
+
+            share_items = self._filtered_share_wishes()
+            self.aux_layout.addWidget(self._build_wish_share_card(share_items))
+            self.aux_layout.addStretch(1)
+            return
+
+        if self._wish_tab == "history":
+            filtered_groups: list[tuple[str, list[dict[str, Any]]]] = []
+            for ym, group_items in w_parts["history_by_month"]:
+                matched = [w for w in group_items if matches_wish_filter(w, self._wish_filter_flags, self._wish_filter_mode)]
+                if matched:
+                    filtered_groups.append((ym, matched))
+
+            if self._wish_history_month != "ALL" and not any(ym == self._wish_history_month for ym, _ in filtered_groups):
+                self._wish_history_month = "ALL"
+
+            if len(filtered_groups) > 1:
+                mrow = QHBoxLayout()
+                mrow.setSpacing(4)
+                for mkey, mlabel in [("ALL", "Wszystkie")] + [(ym, format_month_label(ym)) for ym, _ in filtered_groups]:
+                    is_sel = self._wish_history_month == mkey
+                    mb = QPushButton(mlabel)
+                    mb.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+                    mb.setCursor(Qt.CursorShape.PointingHandCursor)
+                    mb.setStyleSheet(
+                        f"QPushButton {{ background: {'rgba(227, 179, 65, 0.16)' if is_sel else 'transparent'}; "
+                        f"color: {WISH_ACCENT if is_sel else TEXT_MUTED}; "
+                        f"border: 1px solid {WISH_ACCENT if is_sel else BORDER_SUBTLE}; "
+                        "border-radius: 4px; padding: 1px 5px; font-size: 9.5px; font-weight: 600; }}"
+                    )
+                    mb.clicked.connect(lambda _=False, mk=mkey: self._set_wish_history_month(mk))
+                    mrow.addWidget(mb)
+                mrow.addStretch(1)
+                self.aux_layout.addLayout(mrow)
+
+            visible_groups = [
+                (ym, items)
+                for ym, items in filtered_groups
+                if self._wish_history_month == "ALL" or ym == self._wish_history_month
+            ]
+            if not visible_groups:
+                empty = QLabel("Brak zrealizowanych marzeń dla wybranego filtra.")
+                empty.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 11px; padding: 8px 0;")
+                empty.setWordWrap(True)
+                self.aux_layout.addWidget(empty)
+            for ym, group_items in visible_groups:
+                gcard = QFrame()
+                gcard.setStyleSheet(f"QFrame {{ background: {BG_PANEL}; border: 1px solid {BORDER_SUBTLE}; border-radius: 6px; }}")
+                gvl = QVBoxLayout(gcard)
+                gvl.setContentsMargins(8, 6, 8, 6)
+                gvl.setSpacing(4)
+                ghdr = QLabel(f"{format_month_label(ym)} ({len(group_items)})")
+                ghdr.setStyleSheet(f"color: {WISH_ACCENT}; font-size: 10.5px; font-weight: 700; border: none;")
+                gvl.addWidget(ghdr)
+                for item in group_items:
+                    rh = QHBoxLayout()
+                    rh.setSpacing(5)
+                    d_obj = iso_to_local_date(item.get("done_at"), self._tz())
+                    d_lbl = QLabel(d_obj.strftime("%d.%m") if d_obj else "—")
+                    d_lbl.setFixedWidth(34)
+                    d_lbl.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 10px; border: none;")
+                    rh.addWidget(d_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
+
+                    t_lbl = QLabel(item["text"])
+                    t_lbl.setTextFormat(Qt.TextFormat.PlainText)
+                    t_lbl.setWordWrap(True)
+                    t_lbl.setStyleSheet(f"color: {TEXT_PRIMARY}; font-size: 11px; border: none;")
+                    rh.addWidget(t_lbl, 1, Qt.AlignmentFlag.AlignVCenter)
+
+                    fl = normalize_wish_flags(item.get("flags"))
+                    if fl:
+                        parts_html = " ".join(
+                            f"<span style='color:{WISH_FLAG_COLORS.get(f, WISH_ACCENT)};font-weight:700'>{f}</span>"
+                            for f in fl
+                        )
+                        fl_lbl = QLabel(parts_html)
+                        fl_lbl.setTextFormat(Qt.TextFormat.RichText)
+                        fl_lbl.setStyleSheet("font-size: 9.5px; border: none;")
+                        rh.addWidget(fl_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
+
+                    rb = self._small_btn("↩", lambda _=False, wid=item["id"]: self._toggle_wish_done(wid))
+                    rb.setToolTip("Przywróć do aktywnych marzeń")
+                    rh.addWidget(rb, 0, Qt.AlignmentFlag.AlignVCenter)
+                    gvl.addLayout(rh)
+                self.aux_layout.addWidget(gcard)
+            self.aux_layout.addStretch(1)
+            return
+
+        # Default sub-tab: active (+ done today crossed out)
+        all_wishes = w_parts["active_view"]
         wishes = [w for w in all_wishes if matches_wish_filter(w, self._wish_filter_flags, self._wish_filter_mode)]
         if not wishes:
             msg = (
                 "Brak marzeń pasujących do wybranego filtra."
                 if all_wishes and self._wish_filter_flags
-                else "Brak marzeń na liście. Wpisz poniżej albo użyj: +w <treść> #PM"
+                else "Brak aktywnych marzeń. Wpisz poniżej albo użyj: +w <treść> #PM"
             )
             empty = QLabel(msg)
             empty.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 11px; padding: 8px 0;")
             empty.setWordWrap(True)
             self.aux_layout.addWidget(empty)
+
+        if not hasattr(self, "_checkbox_x_icon"):
+            self._checkbox_x_icon = _make_checkbox_x_icon("#7cc593")
+
         for item in wishes:
+            is_done = bool(item.get("done_at"))
             card = QFrame()
             card.setStyleSheet(f"QFrame {{ background: {BG_PANEL}; border: 1px solid {BORDER_SUBTLE}; border-radius: 6px; }}")
             vl = QVBoxLayout(card)
@@ -1923,11 +2236,37 @@ class TaskOrganizerWindow(QWidget):
 
             top = QHBoxLayout()
             top.setSpacing(6)
+
+            chk_btn = QPushButton()
+            chk_btn.setFixedSize(16, 16)
+            chk_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            chk_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            chk_btn.setToolTip("Cofnij realizację" if is_done else "Oznacz marzenie jako zrealizowane")
+            if is_done:
+                chk_btn.setIcon(self._checkbox_x_icon)
+                chk_btn.setIconSize(QSize(10, 10))
+                chk_btn.setStyleSheet(
+                    f"QPushButton {{ background: rgba(70, 109, 83, 0.30); border: 1.5px solid {DONE_COLOR}; "
+                    "border-radius: 3px; padding: 0px; }}"
+                    "QPushButton:hover { background: rgba(70, 109, 83, 0.45); }"
+                )
+            else:
+                chk_btn.setStyleSheet(
+                    "QPushButton { background: transparent; border: 1.5px solid #4d5661; "
+                    "border-radius: 3px; padding: 0px; }"
+                    f"QPushButton:hover {{ border-color: {WISH_ACCENT}; background: rgba(227, 179, 65, 0.14); }}"
+                )
+            chk_btn.clicked.connect(lambda _=False, wid=item["id"]: self._toggle_wish_done(wid))
+            top.addWidget(chk_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+
             lbl = DoubleClickLabel(item["text"])
             lbl.setWordWrap(True)
             lbl.setCursor(Qt.CursorShape.IBeamCursor)
             lbl.setToolTip("Kliknij dwukrotnie, aby edytować")
-            lbl.setStyleSheet(f"color: {TEXT_PRIMARY}; font-size: 12px; border: none; background: transparent;")
+            lbl.setStyleSheet(
+                f"color: {DONE_COLOR if is_done else TEXT_PRIMARY}; font-size: 12px; border: none; background: transparent;"
+                + (" text-decoration: line-through;" if is_done else "")
+            )
             lbl.double_clicked.connect(lambda wid=item["id"]: self._edit_wish_item(wid))
             top.addWidget(lbl, 1, Qt.AlignmentFlag.AlignVCenter)
 
@@ -2082,6 +2421,7 @@ class TaskOrganizerWindow(QWidget):
                 if body:
                     merged_flags = normalize_wish_flags(flags or list(self._wish_filter_flags))
                     self.state.setdefault("wish_items", []).append(make_wish_item(body, flags=merged_flags))
+                    self._wish_tab = "active"
                     self._commit_mutation()
                 return
             if act == "error" and str(args.get("message", "")).startswith("Nieznana komenda:"):
@@ -2090,6 +2430,7 @@ class TaskOrganizerWindow(QWidget):
                 if body:
                     merged_flags = normalize_wish_flags(flags or list(self._wish_filter_flags))
                     self.state.setdefault("wish_items", []).append(make_wish_item(body, flags=merged_flags))
+                    self._wish_tab = "active"
                     self._commit_mutation()
                 return
 
@@ -2137,6 +2478,7 @@ class TaskOrganizerWindow(QWidget):
                 make_wish_item(args["text"], flags=args.get("flags"))
             )
             self._current_view = "wish"
+            self._wish_tab = "active"
             self._commit_mutation()
             return
         if act == "restore":

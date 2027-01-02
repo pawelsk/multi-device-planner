@@ -278,6 +278,90 @@ class TestSyncAndMerge(unittest.TestCase):
         merged = merge_states({"wish_items": [w_old]}, {"wish_items": [w_new]}, now_utc=now)
         self.assertEqual(merged["wish_items"][0]["flags"], ["P", "G"])
 
+    def test_wish_done_history_and_share_text(self):
+        from datetime import date
+
+        from desktop.models import (
+            format_month_label,
+            format_wish_share_text,
+            make_wish_item,
+            normalize_wish_item,
+            partition_wishes,
+        )
+
+        # normalize_wish_item keeps done_at and uses it as updated_at fallback
+        legacy = normalize_wish_item({"id": "wl", "text": "Stare", "done_at": "2026-12-20T10:00:00Z"})
+        self.assertEqual(legacy["done_at"], "2026-12-20T10:00:00Z")
+        self.assertEqual(legacy["updated_at"], "2026-12-20T10:00:00Z")
+
+        # LWW merge preserves newer done_at toggle
+        w_live = make_wish_item("Rower", ["P"])
+        w_live["id"] = "w-toggle"
+        w_live["updated_at"] = "2027-01-02T09:00:00Z"
+        w_done = dict(w_live, done_at="2027-01-02T10:00:00Z", updated_at="2027-01-02T10:00:00Z")
+        now = datetime(2027, 1, 2, 12, 0, tzinfo=timezone.utc)
+        merged = merge_states({"wish_items": [w_live]}, {"wish_items": [w_done]}, now_utc=now)
+        self.assertEqual(merged["wish_items"][0]["done_at"], "2027-01-02T10:00:00Z")
+
+        self.assertEqual(format_month_label("2027-01"), "Styczeń 2027")
+        self.assertEqual(format_month_label("2026-12"), "Grudzień 2026")
+        self.assertEqual(format_month_label("bad"), "bad")
+
+        # Warsaw midnight rollover: 2027-01-01T23:30:00Z is 2027-01-02 00:30 CET
+        w_act_new = {
+            "id": "a2", "text": "Wyjazd", "flags": ["P", "M"],
+            "created_at": "2027-01-02T08:00:00Z", "updated_at": "2027-01-02T08:00:00Z",
+            "done_at": None, "deleted_at": None,
+        }
+        w_act_old = {
+            "id": "a1", "text": "Książka", "flags": ["P"],
+            "created_at": "2027-01-01T08:00:00Z", "updated_at": "2027-01-01T08:00:00Z",
+            "done_at": None, "deleted_at": None,
+        }
+        w_late = {
+            "id": "d-jan", "text": "Nocne marzenie", "flags": ["P", "M"],
+            "created_at": "2026-12-10T08:00:00Z", "updated_at": "2027-01-01T23:30:00Z",
+            "done_at": "2027-01-01T23:30:00Z", "deleted_at": None,
+        }
+        w_dec = {
+            "id": "d-dec", "text": "Grudniowe", "flags": ["M"],
+            "created_at": "2026-12-01T08:00:00Z", "updated_at": "2026-12-15T12:00:00Z",
+            "done_at": "2026-12-15T12:00:00Z", "deleted_at": None,
+        }
+        w_del = {
+            "id": "del", "text": "Usunięte", "flags": ["P"],
+            "created_at": "2027-01-01T08:00:00Z", "updated_at": "2027-01-01T09:00:00Z",
+            "done_at": None, "deleted_at": "2027-01-01T09:00:00Z",
+        }
+
+        all_items = [w_act_old, w_dec, w_del, w_act_new, w_late]
+        jan2 = partition_wishes(all_items, today=date(2027, 1, 2), tz_name="Europe/Warsaw")
+        self.assertEqual([w["id"] for w in jan2["active_only"]], ["a2", "a1"])
+        self.assertEqual([w["id"] for w in jan2["done_today"]], ["d-jan"])
+        self.assertEqual([w["id"] for w in jan2["active_view"]], ["a2", "a1", "d-jan"])
+        self.assertEqual([ym for ym, _ in jan2["history_by_month"]], ["2027-01", "2026-12"])
+
+        jan3 = partition_wishes(all_items, today=date(2027, 1, 3), tz_name="Europe/Warsaw")
+        self.assertEqual([w["id"] for w in jan3["done_today"]], [])
+        self.assertEqual([w["id"] for w in jan3["active_view"]], ["a2", "a1"])
+
+        txt_p_active = format_wish_share_text(
+            all_items, selected_flags=["P"], mode="or", include_done=False,
+            today=date(2027, 1, 2), tz_name="Europe/Warsaw",
+        )
+        self.assertEqual(
+            txt_p_active,
+            "WISH (P) — 02.01.2027 (2)\n☐ Wyjazd [P/M]\n☐ Książka [P]",
+        )
+        txt_pm_and_done = format_wish_share_text(
+            all_items, selected_flags=["P", "M"], mode="and", include_done=True,
+            today=date(2027, 1, 2), tz_name="Europe/Warsaw",
+        )
+        self.assertEqual(
+            txt_pm_and_done,
+            "WISH (P + M) — 02.01.2027 (2)\n☐ Wyjazd [P/M]\n☑ Nocne marzenie [P/M]",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
