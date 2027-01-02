@@ -515,10 +515,225 @@ html, body {
   gap: 7px;
 }
 
+.wish-card.done {
+  opacity: 0.7;
+  border-left-color: var(--done-color);
+}
+
+.wish-card.done .wish-text {
+  color: var(--done-color);
+  text-decoration: line-through;
+}
+
 .wish-card-top {
   display: flex;
   align-items: center;
   gap: 8px;
+}
+
+.wish-check-btn {
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  border: 1.5px solid var(--border-strong);
+  background: transparent;
+  color: transparent;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  cursor: pointer;
+}
+
+.wish-card.done .wish-check-btn {
+  border-color: var(--done-color);
+  background: rgba(70, 109, 83, 0.25);
+  color: #7cc593;
+}
+
+.wish-subtabs {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 5px;
+  margin-bottom: 7px;
+  flex-shrink: 0;
+}
+
+.subtab-btn {
+  height: 28px;
+  border-radius: 7px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  color: var(--text-muted);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.subtab-btn.active {
+  color: var(--wish-accent);
+  border-color: rgba(227, 179, 65, 0.65);
+  background: rgba(227, 179, 65, 0.14);
+}
+
+.wish-month-bar {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  overflow-x: auto;
+  margin-bottom: 7px;
+  flex-shrink: 0;
+  scrollbar-width: none;
+}
+
+.wish-month-bar::-webkit-scrollbar { display: none; }
+
+.wish-month-group {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.wish-month-title {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--wish-accent);
+  letter-spacing: 0.04em;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding-bottom: 3px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.wish-hist-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 0;
+  font-size: 12.5px;
+}
+
+.wish-hist-date {
+  font-size: 10.5px;
+  color: var(--text-dim);
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+  min-width: 36px;
+}
+
+.wish-hist-text {
+  flex: 1;
+  min-width: 0;
+  color: var(--text-primary);
+  word-break: break-word;
+}
+
+.wish-mini-flags {
+  display: inline-flex;
+  gap: 3px;
+  flex-shrink: 0;
+}
+
+.wish-mini-flag {
+  font-size: 9.5px;
+  font-weight: 700;
+  padding: 1px 4px;
+  border-radius: 3px;
+  border: 1px solid currentColor;
+  line-height: 1.2;
+}
+
+.wish-mini-flag[data-flag="P"] { color: #58a6ff; }
+.wish-mini-flag[data-flag="M"] { color: #f472b6; }
+.wish-mini-flag[data-flag="S"] { color: #3fb950; }
+.wish-mini-flag[data-flag="G"] { color: #e3b341; }
+
+.wish-share-tools {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 7px;
+  flex-shrink: 0;
+}
+
+.wish-share-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+.wish-share-toggle input {
+  accent-color: var(--wish-accent);
+}
+
+.dev-chip.wish-share-primary {
+  color: #0d1117;
+  background: var(--wish-accent);
+  border-color: var(--wish-accent);
+}
+
+.wish-share-card {
+  background: #14171c;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.wish-share-hdr {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--wish-accent);
+  padding-bottom: 5px;
+  margin-bottom: 3px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.wish-share-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 2px 0;
+  font-size: 12px;
+  line-height: 1.28;
+  border-bottom: 1px solid rgba(45, 51, 59, 0.45);
+}
+
+.wish-share-row:last-child {
+  border-bottom: none;
+}
+
+.wish-share-box {
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 1.2;
+  flex-shrink: 0;
+}
+
+.wish-share-row.done .wish-share-box,
+.wish-share-row.done .wish-share-text {
+  color: var(--done-color);
+  text-decoration: line-through;
+}
+
+.wish-share-text {
+  flex: 1;
+  min-width: 0;
+  color: var(--text-primary);
+  word-break: break-word;
 }
 
 .wish-text {

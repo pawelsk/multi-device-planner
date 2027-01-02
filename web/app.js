@@ -2,12 +2,13 @@
   "use strict";
 
   const Core = globalThis.PlannerCore;
-  const APP_VERSION = "3.4.0";
+  const APP_VERSION = "3.5.0";
   const CFG_KEY = "task_organizer_cfg_v3";
   const STATE_KEY = "task_organizer_state_v3";
   const DEFAULT_REPO = "pawelsk/multi-device-planner";
   const GIST_FILENAME = "tasks.json";
   const SYNC_INTERVAL_MS = 25000;
+  const WISH_SHARE_PAGE_SIZE = 24;
 
   let config = loadConfig();
   let state = loadLocalState();
@@ -18,6 +19,9 @@
   let draftWishFlags = new Set();
   let wishFilterFlags = new Set();
   let wishFilterMode = "or"; // or | and
+  let wishTab = "active"; // active | history | share
+  let wishHistoryMonth = "ALL";
+  let wishShareIncludeDone = false;
   let editingTaskId = null;
   let editingNoteTarget = null; // { kind: "dev" | "wish", id: string }
   let editWishFlags = new Set();
@@ -85,7 +89,8 @@
       ],
       wish_items: [
         { ...Core.makeWishItem("Weekendowy wyjazd w Bieszczady", ["P", "M"]) },
-        { ...Core.makeWishItem("Nowy ekspres przelewowy do kawy", ["P"]) }
+        { ...Core.makeWishItem("Nowy ekspres przelewowy do kawy", ["P"]) },
+        { ...Core.makeWishItem("Wspólna kolacja w sushi barze", ["P", "M"]), done_at: oldDone }
       ]
     };
   }
@@ -171,15 +176,34 @@
     renderDevList(notes);
 
     // WISH
-    const allWishes = state.wish_items
-      .filter((w) => !w.deleted_at)
-      .sort((a, b) => (b.created_at || "").localeCompare(a.created_at || ""));
-    const filteredWishes = allWishes.filter((w) => Core.matchesWishFilter(w, wishFilterFlags, wishFilterMode));
-    $("wishCount").textContent = wishFilterFlags.size
-      ? `${filteredWishes.length}/${allWishes.length}`
-      : String(allWishes.length);
+    const wParts = Core.partitionWishes(state.wish_items, today, tz());
+    const activeMatched = wParts.active_only.filter((w) => Core.matchesWishFilter(w, wishFilterFlags, wishFilterMode));
+    const histMatched = wParts.history.filter((w) => Core.matchesWishFilter(w, wishFilterFlags, wishFilterMode));
+    $("wishTabActive").textContent = `Aktywne (${activeMatched.length})`;
+    $("wishTabHistory").textContent = `Historia (${histMatched.length})`;
+    $("wishTabActive").classList.toggle("active", wishTab === "active");
+    $("wishTabHistory").classList.toggle("active", wishTab === "history");
+    $("wishTabShare").classList.toggle("active", wishTab === "share");
+    $("wishMonthBar").classList.toggle("hidden", wishTab !== "history");
+    $("wishShareTools").classList.toggle("hidden", wishTab !== "share");
+    $("wishShareIncludeDone").checked = wishShareIncludeDone;
+
+    if (wishTab === "history") {
+      $("wishCount").textContent = String(histMatched.length);
+      renderWishHistory(wParts.history_by_month);
+    } else if (wishTab === "share") {
+      const shareBase = wishShareIncludeDone ? wParts.active_only.concat(wParts.history) : wParts.active_only;
+      const shareItems = shareBase.filter((w) => Core.matchesWishFilter(w, wishFilterFlags, wishFilterMode));
+      $("wishCount").textContent = String(shareItems.length);
+      renderWishShare(shareItems, today);
+    } else {
+      const viewItems = wParts.active_view.filter((w) => Core.matchesWishFilter(w, wishFilterFlags, wishFilterMode));
+      $("wishCount").textContent = wishFilterFlags.size
+        ? `${activeMatched.length}/${wParts.active_only.length}`
+        : String(wParts.active_only.length);
+      renderWishList(viewItems, wParts.active_view.length > 0 && wishFilterFlags.size > 0);
+    }
     renderWishFilterBar();
-    renderWishList(filteredWishes, allWishes.length > 0 && wishFilterFlags.size > 0);
 
     // History
     const filter = ($("historySearch").value || "").trim().toLowerCase();
@@ -195,10 +219,10 @@
       $("view" + cap).classList.toggle("active", currentView === v);
       $("nav" + cap).classList.toggle("active", currentView === v);
     });
-    const showComposer = currentView === "list" || currentView === "dev" || currentView === "wish";
+    const showComposer = currentView === "list" || currentView === "dev" || (currentView === "wish" && wishTab === "active");
     $("composerForm").classList.toggle("hidden", !showComposer);
     $("taskChips").classList.toggle("hidden", currentView !== "list");
-    $("wishChips").classList.toggle("hidden", currentView !== "wish");
+    $("wishChips").classList.toggle("hidden", currentView !== "wish" || wishTab !== "active");
     if (currentView === "dev") {
       $("composerInput").placeholder = "Dodaj notatkę / pomysł na rozwój apki...";
     } else if (currentView === "wish") {
@@ -212,6 +236,12 @@
     sendBtn.classList.toggle("priv-mode", currentView === "list" && draftList === "PRIV");
 
     updateChipsUi();
+  }
+
+  function wishScopeLabel() {
+    const filt = Core.normalizeWishFlags(Array.from(wishFilterFlags));
+    if (!filt.length) return "Wszystkie";
+    return filt.join(wishFilterMode === "and" ? " + " : ", ");
   }
 
   function renderWishFilterBar() {
@@ -314,24 +344,224 @@
     if (!wishes.length) {
       container.innerHTML = filteredEmpty
         ? '<div class="empty-state">Brak marzeń pasujących do wybranego filtra.</div>'
-        : '<div class="empty-state">Pusta lista marzeń. Dodaj pierwsze na dole ekranu.</div>';
+        : '<div class="empty-state">Brak aktywnych marzeń. Dodaj pierwsze na dole ekranu.</div>';
       return;
     }
     container.innerHTML = wishes.map((item) => {
+      const isDone = Boolean(item.done_at);
       const activeSet = new Set(Core.normalizeWishFlags(item.flags));
       const pills = Core.WISH_FLAGS.map((f) => {
         const act = activeSet.has(f) ? " active" : "";
         return `<button type="button" class="wish-pill${act}" data-action="wish-toggle-flag" data-flag="${f}" aria-pressed="${activeSet.has(f)}">${f}</button>`;
       }).join("");
       return `
-        <article class="wish-card" data-id="${escapeHtml(item.id)}">
+        <article class="wish-card${isDone ? " done" : ""}" data-id="${escapeHtml(item.id)}">
           <div class="wish-card-top">
+            <button type="button" class="wish-check-btn" data-action="wish-toggle-done" aria-label="${isDone ? "Cofnij realizację" : "Oznacz jako zrealizowane"}">${checkSvg()}</button>
             <div class="wish-text" data-action="wish-edit" title="Dotknij, aby edytować">${escapeHtml(item.text)}</div>
             <button type="button" class="dev-chip danger" data-action="wish-delete">Usuń</button>
           </div>
           <div class="wish-flags-row">${pills}</div>
         </article>`;
     }).join("");
+  }
+
+  function renderWishHistory(historyByMonth) {
+    const monthBar = $("wishMonthBar");
+    const container = $("wishList");
+    const groups = [];
+    for (const [ym, items] of historyByMonth) {
+      const matched = items.filter((w) => Core.matchesWishFilter(w, wishFilterFlags, wishFilterMode));
+      if (matched.length) groups.push([ym, matched]);
+    }
+    if (groups.length > 1) {
+      monthBar.classList.remove("hidden");
+      const btns = [["ALL", "Wszystkie"]].concat(groups.map(([ym]) => [ym, Core.formatMonthLabel(ym)]));
+      monthBar.innerHTML = btns.map(([k, lbl]) => (
+        `<button type="button" class="chip chip-sm${wishHistoryMonth === k ? " active-all" : ""}" data-wish-month="${escapeHtml(k)}">${escapeHtml(lbl)}</button>`
+      )).join("");
+    } else {
+      monthBar.innerHTML = "";
+      monthBar.classList.add("hidden");
+      if (wishHistoryMonth !== "ALL" && !groups.some(([ym]) => ym === wishHistoryMonth)) {
+        wishHistoryMonth = "ALL";
+      }
+    }
+
+    const visibleGroups = groups.filter(([ym]) => wishHistoryMonth === "ALL" || ym === wishHistoryMonth);
+    if (!visibleGroups.length) {
+      container.innerHTML = '<div class="empty-state">Brak zrealizowanych marzeń dla wybranego filtra.</div>';
+      return;
+    }
+    container.innerHTML = visibleGroups.map(([ym, items]) => {
+      const rows = items.map((item) => {
+        const dStr = Core.isoToLocalDateStr(item.done_at, tz()) || "";
+        const shortDate = dStr.length === 10 ? `${dStr.slice(8, 10)}.${dStr.slice(5, 7)}` : "—";
+        const flHtml = Core.normalizeWishFlags(item.flags).map((f) => `<span class="wish-mini-flag" data-flag="${f}">${f}</span>`).join("");
+        return `
+          <div class="wish-hist-row" data-id="${escapeHtml(item.id)}">
+            <span class="wish-hist-date">${escapeHtml(shortDate)}</span>
+            <span class="wish-hist-text">${escapeHtml(item.text)}</span>
+            <span class="wish-mini-flags">${flHtml}</span>
+            <button type="button" class="dev-chip" data-action="wish-toggle-done" title="Przywróć do aktywnych">↩</button>
+          </div>`;
+      }).join("");
+      return `
+        <section class="wish-month-group">
+          <div class="wish-month-title">
+            <span>${escapeHtml(Core.formatMonthLabel(ym))}</span>
+            <span>${items.length}</span>
+          </div>
+          ${rows}
+        </section>`;
+    }).join("");
+  }
+
+  function renderWishShare(items, today) {
+    const container = $("wishList");
+    const dStr = today.length === 10 ? `${today.slice(8, 10)}.${today.slice(5, 7)}.${today.slice(0, 4)}` : today;
+    const rows = items.length
+      ? items.map((item) => {
+        const isDone = Boolean(item.done_at);
+        const flHtml = Core.normalizeWishFlags(item.flags).map((f) => `<span class="wish-mini-flag" data-flag="${f}">${f}</span>`).join("");
+        return `
+          <div class="wish-share-row${isDone ? " done" : ""}">
+            <span class="wish-share-box">${isDone ? "☑" : "☐"}</span>
+            <span class="wish-share-text">${escapeHtml(item.text)}</span>
+            <span class="wish-mini-flags">${flHtml}</span>
+          </div>`;
+      }).join("")
+      : '<div class="empty-state">Brak marzeń pasujących do filtra.</div>';
+
+    container.innerHTML = `
+      <div class="wish-share-card" id="wishShareCard">
+        <div class="wish-share-hdr">
+          <span>WISH · ${escapeHtml(wishScopeLabel())} (${items.length})</span>
+          <span>${escapeHtml(dStr)}</span>
+        </div>
+        ${rows}
+      </div>`;
+  }
+
+  function wrapCanvasText(ctx, text, maxWidth) {
+    const words = String(text || "").split(/\s+/);
+    const lines = [];
+    let current = "";
+    for (const word of words) {
+      const candidate = current ? `${current} ${word}` : word;
+      if (ctx.measureText(candidate).width <= maxWidth || !current) {
+        current = candidate;
+      } else {
+        lines.push(current);
+        current = word;
+      }
+    }
+    if (current) lines.push(current);
+    return lines.length ? lines : [""];
+  }
+
+  async function renderWishShareCanvasBlobs(items) {
+    const today = Core.todayDateStr(tz());
+    const dateLabel = today.length === 10 ? `${today.slice(8, 10)}.${today.slice(5, 7)}.${today.slice(0, 4)}` : today;
+    const scope = wishScopeLabel();
+    const flagColors = { P: "#58a6ff", M: "#f472b6", S: "#3fb950", G: "#e3b341" };
+    const pages = [];
+    for (let i = 0; i < items.length; i += WISH_SHARE_PAGE_SIZE) {
+      pages.push(items.slice(i, i + WISH_SHARE_PAGE_SIZE));
+    }
+    const dpr = 2;
+    const width = 420;
+    const padX = 16;
+    const padY = 14;
+    const fontRow = '500 13px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
+    const fontHdr = '700 13px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
+    const fontFlag = '700 10px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
+    const blobs = [];
+
+    for (let p = 0; p < pages.length; p++) {
+      const pageItems = pages[p];
+      const probe = document.createElement("canvas").getContext("2d");
+      probe.font = fontRow;
+      const measured = pageItems.map((item) => {
+        const fl = Core.normalizeWishFlags(item.flags);
+        const flagReserve = fl.length ? fl.length * 22 + 8 : 0;
+        const lines = wrapCanvasText(probe, item.text, width - padX * 2 - 22 - flagReserve);
+        return { item, fl, lines, h: Math.max(22, lines.length * 17 + 7) };
+      });
+      const totalHeight = padY * 2 + 28 + measured.reduce((acc, m) => acc + m.h, 0) + 6;
+      const canvas = document.createElement("canvas");
+      canvas.width = width * dpr;
+      canvas.height = totalHeight * dpr;
+      const ctx = canvas.getContext("2d");
+      ctx.scale(dpr, dpr);
+
+      ctx.fillStyle = "#14171c";
+      ctx.fillRect(0, 0, width, totalHeight);
+      ctx.strokeStyle = "#3b4450";
+      ctx.lineWidth = 1;
+      ctx.strokeRect(0.5, 0.5, width - 1, totalHeight - 1);
+
+      const pageSuffix = pages.length > 1 ? ` · str. ${p + 1}/${pages.length}` : "";
+      ctx.font = fontHdr;
+      ctx.fillStyle = "#e3b341";
+      ctx.fillText(`WISH · ${scope} (${items.length})${pageSuffix}`, padX, padY + 13);
+      ctx.font = '500 11px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
+      ctx.fillStyle = "#8b949e";
+      const dw = ctx.measureText(dateLabel).width;
+      ctx.fillText(dateLabel, width - padX - dw, padY + 13);
+
+      let y = padY + 24;
+      ctx.strokeStyle = "#2d333b";
+      ctx.beginPath();
+      ctx.moveTo(padX, y);
+      ctx.lineTo(width - padX, y);
+      ctx.stroke();
+      y += 6;
+
+      for (const m of measured) {
+        const isDone = Boolean(m.item.done_at);
+        ctx.font = fontRow;
+        ctx.fillStyle = isDone ? "#466d53" : "#8b949e";
+        ctx.fillText(isDone ? "☑" : "☐", padX, y + 13);
+        ctx.fillStyle = isDone ? "#466d53" : "#e6edf3";
+        m.lines.forEach((line, li) => {
+          const ly = y + 13 + li * 17;
+          ctx.fillText(line, padX + 20, ly);
+          if (isDone) {
+            const lw = ctx.measureText(line).width;
+            ctx.strokeStyle = "#466d53";
+            ctx.beginPath();
+            ctx.moveTo(padX + 20, ly - 4);
+            ctx.lineTo(padX + 20 + lw, ly - 4);
+            ctx.stroke();
+          }
+        });
+        let fx = width - padX;
+        ctx.font = fontFlag;
+        for (let fi = m.fl.length - 1; fi >= 0; fi--) {
+          const f = m.fl[fi];
+          const bw = 18;
+          fx -= bw;
+          ctx.strokeStyle = flagColors[f] || "#e3b341";
+          ctx.strokeRect(fx + 0.5, y + 2.5, bw - 1, 14);
+          ctx.fillStyle = flagColors[f] || "#e3b341";
+          const tw = ctx.measureText(f).width;
+          ctx.fillText(f, fx + (bw - tw) / 2, y + 13);
+          fx -= 4;
+        }
+        y += m.h;
+        ctx.strokeStyle = "rgba(45, 51, 59, 0.5)";
+        ctx.beginPath();
+        ctx.moveTo(padX, y);
+        ctx.lineTo(width - padX, y);
+        ctx.stroke();
+      }
+      const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/png"));
+      const slug = Core.normalizeWishFlags(Array.from(wishFilterFlags)).join("-") || "all";
+      const fileName = pages.length === 1 ? `wish-${slug}-${today}.png` : `wish-${slug}-${today}-${p + 1}.png`;
+      if (blob) blobs.push({ blob, name: fileName });
+    }
+    return blobs;
   }
 
   function renderHistoryList(items) {
@@ -703,6 +933,115 @@
       });
     }
 
+    const wishSubtabs = $("wishSubtabs");
+    if (wishSubtabs) {
+      wishSubtabs.addEventListener("click", (e) => {
+        const btn = e.target.closest("[data-wish-tab]");
+        if (!btn) return;
+        wishTab = btn.dataset.wishTab;
+        render();
+      });
+    }
+
+    const wishMonthBar = $("wishMonthBar");
+    if (wishMonthBar) {
+      wishMonthBar.addEventListener("click", (e) => {
+        const btn = e.target.closest("[data-wish-month]");
+        if (!btn) return;
+        wishHistoryMonth = btn.dataset.wishMonth;
+        render();
+      });
+    }
+
+    const wishShareIncludeDoneEl = $("wishShareIncludeDone");
+    if (wishShareIncludeDoneEl) {
+      wishShareIncludeDoneEl.addEventListener("change", (e) => {
+        wishShareIncludeDone = Boolean(e.target.checked);
+        render();
+      });
+    }
+
+    const btnWishCopyText = $("btnWishCopyText");
+    if (btnWishCopyText) {
+      btnWishCopyText.addEventListener("click", async () => {
+        const today = Core.todayDateStr(tz());
+        const text = Core.formatWishShareText(
+          state.wish_items,
+          wishFilterFlags,
+          wishFilterMode,
+          wishShareIncludeDone,
+          today,
+          tz()
+        );
+        try {
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            await navigator.clipboard.writeText(text);
+          } else {
+            const ta = document.createElement("textarea");
+            ta.value = text;
+            ta.style.position = "fixed";
+            ta.style.opacity = "0";
+            document.body.appendChild(ta);
+            ta.focus();
+            ta.select();
+            document.execCommand("copy");
+            document.body.removeChild(ta);
+          }
+          showToast("Skopiowano listę WISH jako tekst");
+        } catch (_err) {
+          showToast("Nie udało się skopiować tekstu");
+        }
+      });
+    }
+
+    const btnWishSharePng = $("btnWishSharePng");
+    if (btnWishSharePng) {
+      btnWishSharePng.addEventListener("click", async () => {
+        const today = Core.todayDateStr(tz());
+        const wParts = Core.partitionWishes(state.wish_items, today, tz());
+        const shareBase = wishShareIncludeDone ? wParts.active_only.concat(wParts.history) : wParts.active_only;
+        const shareItems = shareBase.filter((w) => Core.matchesWishFilter(w, wishFilterFlags, wishFilterMode));
+        if (!shareItems.length) {
+          showToast("Brak marzeń do wysłania");
+          return;
+        }
+        try {
+          const blobs = await renderWishShareCanvasBlobs(shareItems);
+          if (!blobs.length) {
+            showToast("Nie udało się wygenerować obrazu PNG");
+            return;
+          }
+          const files = blobs.map((b) => new File([b.blob], b.name, { type: "image/png" }));
+          if (navigator.canShare && navigator.canShare({ files }) && navigator.share) {
+            try {
+              await navigator.share({
+                title: `WISH · ${wishScopeLabel()}`,
+                files
+              });
+              return;
+            } catch (shareErr) {
+              if (shareErr && shareErr.name === "AbortError") return;
+            }
+          }
+          blobs.forEach((b, idx) => {
+            const url = URL.createObjectURL(b.blob);
+            const a = document.createElement("a");
+            a.href = url;
+            a.download = b.name;
+            document.body.appendChild(a);
+            setTimeout(() => {
+              a.click();
+              document.body.removeChild(a);
+              setTimeout(() => URL.revokeObjectURL(url), 2000);
+            }, idx * 120);
+          });
+          showToast(blobs.length > 1 ? `Pobrano ${blobs.length} obrazy PNG` : "Pobrano obraz PNG");
+        } catch (_err) {
+          showToast("Błąd generowania PNG");
+        }
+      });
+    }
+
     const noteEditFlags = $("noteEditFlags");
     if (noteEditFlags) {
       noteEditFlags.addEventListener("click", (e) => {
@@ -795,6 +1134,7 @@
       if (parsed.action === "add_wish") {
         state.wish_items.push(Core.makeWishItem(parsed.args.text, parsed.args.flags));
         currentView = "wish";
+        wishTab = "active";
         commitChange();
         return;
       }
@@ -886,7 +1226,7 @@
       }
     });
 
-    // WISH list actions (Issue #5 & #17)
+    // WISH list actions (Issues #5, #17, #21)
     $("wishList").addEventListener("click", (e) => {
       const btn = e.target.closest("[data-action]");
       if (!btn) return;
@@ -895,7 +1235,13 @@
       const item = state.wish_items.find((w) => w.id === card.dataset.id);
       if (!item) return;
       const act = btn.dataset.action;
-      if (act === "wish-edit") {
+      if (act === "wish-toggle-done") {
+        const now = Core.utcNowIso();
+        item.done_at = item.done_at ? null : now;
+        item.updated_at = now;
+        showToast(item.done_at ? "Marzenie zrealizowane!" : "Przywrócono do aktywnych");
+        commitChange();
+      } else if (act === "wish-edit") {
         openNoteEditSheet("wish", item.id);
       } else if (act === "wish-toggle-flag") {
         const f = btn.dataset.flag;

@@ -20,7 +20,7 @@
       <div class="brand">
         <span class="brand-dot" id="syncDot" aria-hidden="true"></span>
         <h1>Zadania</h1>
-        <span class="version-pill" id="appVersionBadge">v3.4.0</span>
+        <span class="version-pill" id="appVersionBadge">v3.5.0</span>
         <span class="sync-label" id="syncLabel">Demo</span>
       </div>
       <div class="topbar-actions">
@@ -83,6 +83,11 @@
           <span class="section-label wish-label">Lista marzeń (WISH)</span>
           <span class="section-count" id="wishCount">0</span>
         </div>
+        <div class="wish-subtabs" id="wishSubtabs" role="tablist" aria-label="Widoki WISH">
+          <button type="button" class="subtab-btn active" data-wish-tab="active" id="wishTabActive">Aktywne</button>
+          <button type="button" class="subtab-btn" data-wish-tab="history" id="wishTabHistory">Historia</button>
+          <button type="button" class="subtab-btn" data-wish-tab="share" id="wishTabShare">Kompakt</button>
+        </div>
         <div class="wish-filter-bar" id="wishFilterBar" aria-label="Filtr osób P/M/S/G">
           <button type="button" class="chip chip-sm active-all" data-wish-filter="ALL">Wszystkie</button>
           <button type="button" class="chip chip-sm wish-flag-btn" data-wish-filter="P" data-flag="P">P</button>
@@ -90,6 +95,16 @@
           <button type="button" class="chip chip-sm wish-flag-btn" data-wish-filter="S" data-flag="S">S</button>
           <button type="button" class="chip chip-sm wish-flag-btn" data-wish-filter="G" data-flag="G">G</button>
           <button type="button" class="chip chip-sm wish-mode-btn hidden" id="wishFilterModeBtn" title="Przełącz tryb filtrowania wielu flag (LUB / I)">LUB</button>
+        </div>
+        <div class="wish-month-bar hidden" id="wishMonthBar" aria-label="Filtr miesiąca historii WISH"></div>
+        <div class="wish-share-tools hidden" id="wishShareTools">
+          <label class="wish-share-toggle">
+            <input type="checkbox" id="wishShareIncludeDone">
+            <span>Zrealizowane</span>
+          </label>
+          <div class="spacer"></div>
+          <button type="button" class="dev-chip" id="btnWishCopyText">Kopiuj tekst</button>
+          <button type="button" class="dev-chip wish-share-primary" id="btnWishSharePng">PNG / Wyślij</button>
         </div>
         <div class="aux-scroll" id="wishList"></div>
       </section>
@@ -288,7 +303,7 @@
       </div>
       <p class="settings-hint">Token zapisuje się wyłącznie lokalnie w pamięci przeglądarki tego urządzenia. Godziny przypomnień zapisują się w Giście i są odczytywane przez GitHub Actions (<code>notify.yml</code>).</p>
       <div class="settings-version-row">
-        <span class="settings-version-text">Wersja PWA: <strong id="settingsVersionLabel">v3.4.0</strong></span>
+        <span class="settings-version-text">Wersja PWA: <strong id="settingsVersionLabel">v3.5.0</strong></span>
         <button type="button" class="btn-ghost btn-sm" id="btnForceUpdate">Wymuś aktualizację</button>
       </div>
       <div class="sheet-actions">

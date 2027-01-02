@@ -365,8 +365,108 @@ def matches_wish_filter(item: dict[str, Any], selected_flags: list[str] | set[st
     return any(f in item_flags for f in filt)
 
 
+POLISH_MONTH_NAMES: dict[int, str] = {
+    1: "Styczeń",
+    2: "Luty",
+    3: "Marzec",
+    4: "Kwiecień",
+    5: "Maj",
+    6: "Czerwiec",
+    7: "Lipiec",
+    8: "Sierpień",
+    9: "Wrzesień",
+    10: "Październik",
+    11: "Listopad",
+    12: "Grudzień",
+}
+
+
+def format_month_label(ym: str) -> str:
+    """Format 'YYYY-MM' as Polish label like 'Styczeń 2027'."""
+    parts = (ym or "").split("-")
+    if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+        month_num = int(parts[1])
+        name = POLISH_MONTH_NAMES.get(month_num)
+        if name:
+            return f"{name} {parts[0]}"
+    return ym or "—"
+
+
+def partition_wishes(
+    wishes: list[dict[str, Any]],
+    today: date | None = None,
+    tz_name: str | None = None,
+) -> dict[str, Any]:
+    """Split wishes into active view (uncompleted + done today) and monthly completed history."""
+    ref = today or today_in_tz(tz_name)
+    active_only: list[dict[str, Any]] = []
+    done_today: list[dict[str, Any]] = []
+    history: list[dict[str, Any]] = []
+
+    for item in wishes or []:
+        if item.get("deleted_at"):
+            continue
+        if not item.get("done_at"):
+            active_only.append(item)
+        else:
+            history.append(item)
+            if iso_to_local_date(item.get("done_at"), tz_name) == ref:
+                done_today.append(item)
+
+    active_only.sort(key=lambda w: (w.get("created_at") or "", w.get("id") or ""), reverse=True)
+    done_today.sort(key=lambda w: (w.get("done_at") or "", w.get("id") or ""))
+    history.sort(
+        key=lambda w: parse_iso_datetime(w.get("done_at")) or parse_iso_datetime("1970-01-01T00:00:00Z"),
+        reverse=True,
+    )
+
+    by_month_map: dict[str, list[dict[str, Any]]] = {}
+    for item in history:
+        d = iso_to_local_date(item.get("done_at"), tz_name)
+        ym = f"{d.year:04d}-{d.month:02d}" if d else "0000-00"
+        by_month_map.setdefault(ym, []).append(item)
+
+    history_by_month = sorted(by_month_map.items(), key=lambda kv: kv[0], reverse=True)
+    return {
+        "active_only": active_only,
+        "done_today": done_today,
+        "active_view": active_only + done_today,
+        "history": history,
+        "history_by_month": history_by_month,
+    }
+
+
+def format_wish_share_text(
+    wishes: list[dict[str, Any]],
+    selected_flags: list[str] | set[str] | tuple[str, ...] | None = None,
+    mode: str = "or",
+    include_done: bool = False,
+    today: date | None = None,
+    tz_name: str | None = None,
+) -> str:
+    """Format compact plain-text wish list ready to copy/share to another person."""
+    ref = today or today_in_tz(tz_name)
+    filt = normalize_wish_flags(list(selected_flags) if selected_flags else [])
+    if filt:
+        sep = " + " if mode == "and" else ", "
+        scope = sep.join(filt)
+    else:
+        scope = "Wszystkie"
+
+    w_parts = partition_wishes(wishes or [], today=ref, tz_name=tz_name)
+    base = w_parts["active_only"] + w_parts["history"] if include_done else w_parts["active_only"]
+    visible = [w for w in base if matches_wish_filter(w, filt, mode=mode)]
+    lines = [f"WISH ({scope}) — {ref.strftime('%d.%m.%Y')} ({len(visible)})"]
+    for w in visible:
+        mark = "☑" if w.get("done_at") else "☐"
+        fl = normalize_wish_flags(w.get("flags"))
+        suffix = f" [{'/'.join(fl)}]" if fl else ""
+        lines.append(f"{mark} {w.get('text', '')}{suffix}")
+    return "\n".join(lines)
+
+
 def normalize_wish_item(raw: Any) -> dict[str, Any] | None:
-    """Normalize a single WISH item (loose wishlist with optional P/M/S/G person flags)."""
+    """Normalize a single WISH item (wishlist with optional P/M/S/G flags and done_at)."""
     now = utc_now_iso()
     if isinstance(raw, str):
         text = raw.strip()
@@ -378,6 +478,7 @@ def normalize_wish_item(raw: Any) -> dict[str, Any] | None:
             "flags": [],
             "created_at": now,
             "updated_at": now,
+            "done_at": None,
             "deleted_at": None,
         }
     if not isinstance(raw, dict):
@@ -386,7 +487,8 @@ def normalize_wish_item(raw: Any) -> dict[str, Any] | None:
     if not text and not raw.get("deleted_at"):
         return None
     created_at = str(raw.get("created_at") or now).strip() or now
-    updated_at = str(raw.get("updated_at") or created_at).strip() or created_at
+    updated_at = str(raw.get("updated_at") or raw.get("done_at") or created_at).strip() or created_at
+    done_at = str(raw["done_at"]).strip() if raw.get("done_at") else None
     deleted_at = str(raw["deleted_at"]).strip() if raw.get("deleted_at") else None
     return {
         "id": str(raw.get("id") or uuid.uuid4()),
@@ -394,6 +496,7 @@ def normalize_wish_item(raw: Any) -> dict[str, Any] | None:
         "flags": normalize_wish_flags(raw.get("flags")),
         "created_at": created_at,
         "updated_at": updated_at,
+        "done_at": done_at,
         "deleted_at": deleted_at,
     }
 
@@ -658,6 +761,7 @@ def make_wish_item(text: str, flags: list[str] | tuple[str, ...] | None = None) 
         "flags": normalize_wish_flags(flags or []),
         "created_at": now,
         "updated_at": now,
+        "done_at": None,
         "deleted_at": None,
     }
 
