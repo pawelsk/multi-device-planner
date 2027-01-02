@@ -151,3 +151,60 @@ test("v3.3.0: wish_items LWW merge, custom recurrence intervals, and 18:05 -> 21
   }
   assert.deepEqual(ulaDates, ["2026-12-31", "2027-01-31", "2027-02-28", "2027-03-31"]);
 });
+
+test("v3.4.0: WISH flags/filters (#17), dev issue_state merge (#16), and deadline+every_n_days undo/revive (#18)", () => {
+  assert.deepEqual(Core.parseCommand("+w wyjazd w góry #pm", "2027-01-02"), {
+    action: "add_wish",
+    args: { text: "Wyjazd w góry", flags: ["P", "M"] }
+  });
+  assert.deepEqual(Core.normalizeWishFlags(["g", "P", "x", "p"]), ["P", "G"]);
+  const wPm = Core.makeWishItem("Wspólne", ["P", "M"]);
+  const wP = Core.makeWishItem("Tylko P", ["P"]);
+  assert.equal(Core.matchesWishFilter(wPm, ["P", "M"], "or"), true);
+  assert.equal(Core.matchesWishFilter(wP, ["P", "M"], "or"), true);
+  assert.equal(Core.matchesWishFilter(wPm, ["P", "M"], "and"), true);
+  assert.equal(Core.matchesWishFilter(wP, ["P", "M"], "and"), false);
+
+  const mDone = Core.mergeStates(
+    { dev_notes: [{ id: "n1", text: "New", done_at: "2027-01-02T09:00:00Z", updated_at: "2027-01-02T11:00:00Z", issue_number: 5, issue_state: null }] },
+    { dev_notes: [{ id: "n1", text: "Old", done_at: "2027-01-02T09:00:00Z", updated_at: "2027-01-02T10:00:00Z", issue_number: 5, issue_state: "closed" }] },
+    Date.parse("2027-01-02T12:00:00Z")
+  );
+  assert.equal(mDone.dev_notes[0].issue_state, "closed");
+
+  const mOpen = Core.mergeStates(
+    { dev_notes: [{ id: "n1", text: "Reopened", done_at: null, updated_at: "2027-01-02T11:00:00Z", issue_number: 5, issue_state: null }] },
+    { dev_notes: [{ id: "n1", text: "Closed", done_at: "2027-01-02T09:00:00Z", updated_at: "2027-01-02T10:00:00Z", issue_number: 5, issue_state: "closed" }] },
+    Date.parse("2027-01-02T12:00:00Z")
+  );
+  assert.equal(mOpen.dev_notes[0].issue_state, null);
+
+  const st = Core.emptyState();
+  Core.ensureRecurringSeries(st);
+  const t1 = {
+    id: "rec-dl-1",
+    list: "EPAM",
+    text: "Status co 3 dni",
+    deadline: "2027-01-03",
+    remind: true,
+    created_at: "2027-01-02T09:00:00Z",
+    updated_at: "2027-01-02T09:00:00Z",
+    done_at: null,
+    deleted_at: null,
+    order: null,
+    recurrence: { series_key: "custom-rec-dl-1", kind: "every_n_days", interval: 3, end_date: null }
+  };
+  st.tasks.push(t1);
+  Core.handleRecurringToggleDone(st, t1, "2027-01-02T10:00:00Z");
+  const t2 = st.tasks.find((t) => t.id === "recurring-custom-rec-dl-1-2027-01-06");
+  assert.ok(t2);
+  Core.handleRecurringToggleDone(st, t1, "2027-01-02T10:01:00Z");
+  assert.equal(t2.superseded, true);
+  assert.ok(t2.deleted_at);
+  Core.handleRecurringToggleDone(st, t1, "2027-01-02T10:02:00Z");
+  assert.equal(t2.deleted_at, null);
+  Core.handleRecurringToggleDone(st, t1, "2027-01-02T10:03:00Z");
+  t1.deadline = "2027-01-05";
+  Core.handleRecurringToggleDone(st, t1, "2027-01-02T10:04:00Z");
+  assert.ok(st.tasks.find((t) => t.id === "recurring-custom-rec-dl-1-2027-01-08"));
+});

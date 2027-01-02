@@ -7,13 +7,14 @@ import ctypes
 import os
 import subprocess
 import sys
+import time
 import webbrowser
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 from PySide6.QtCore import QEvent, QPoint, QRect, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QAction, QColor, QIcon, QPainter, QPalette, QPen, QPixmap
+from PySide6.QtGui import QAction, QColor, QIcon, QKeySequence, QPainter, QPalette, QPen, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -43,16 +44,21 @@ from PySide6.QtWidgets import (
 from .models import (
     DEFAULT_REMIND_HOURS,
     DEFAULT_TIMEZONE,
+    WISH_FLAGS,
     empty_state,
     ensure_recurring_series,
+    extract_wish_flags_from_text,
     format_recurrence_label,
+    handle_recurring_toggle_done,
     make_dev_note,
     make_task,
     make_wish_item,
+    matches_wish_filter,
     merge_states,
     normalize_deadline,
     normalize_recurrence,
     normalize_remind_hours,
+    normalize_wish_flags,
     today_in_tz,
     utc_now_iso,
 )
@@ -63,6 +69,7 @@ from .parser import (
     is_task_visible_active,
     move_task_relative,
     parse_command,
+    parse_deadline_token,
     partition_tasks,
     swap_tasks,
 )
@@ -81,6 +88,7 @@ from .version import __version__
 BADGE_WIDTH = 52
 MUTEX_NAME = "Local\\TaskOrganizerPySide6Mutex"
 STARTUP_LINK_NAME = "TaskOrganizer.lnk"
+ISSUE_RECONCILE_INTERVAL_SEC = 600
 
 # Keep colors synchronized with handoff v2.2 & web PWA.
 BG_MAIN = "#16191e"
@@ -94,6 +102,12 @@ PRIV_ACCENT = "#a371f7"
 PRIV_TEXT = "#c4b5fd"
 DEV_ACCENT = "#3fb950"
 WISH_ACCENT = "#e3b341"
+WISH_FLAG_COLORS = {
+    "P": "#58a6ff",
+    "M": "#f472b6",
+    "S": "#3fb950",
+    "G": "#e3b341",
+}
 FIRST_EPAM_BORDER = "#f59e0b"
 FIRST_EPAM_BG = "#231d15"
 FIRST_PRIV_BORDER = "#d97706"
@@ -315,8 +329,8 @@ class TitleBar(QWidget):
         self.setFixedHeight(34)
 
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(10, 4, 6, 2)
-        layout.setSpacing(2)
+        layout.setContentsMargins(8, 4, 5, 2)
+        layout.setSpacing(1)
 
         self.title_lbl = QLabel("Zadania")
         self.title_lbl.setToolTip(f"Task Organizer v{__version__}")
@@ -332,7 +346,7 @@ class TitleBar(QWidget):
         layout.addWidget(self.version_lbl)
         layout.addStretch(1)
 
-        self.btn_list = self._icon_btn("☰", "Lista EPAM / PRIV", self._win.show_list_view)
+        self.btn_list = self._icon_btn("TASKS", "Zakładka TASKS (EPAM / PRIV)", self._win.show_list_view, wide=True)
         self.btn_dev = self._icon_btn("DEV", "Notatki rozwojowe DEV", self._win.show_dev_view, wide=True)
         self.btn_wish = self._icon_btn("WISH", "Lista marzeń WISH", self._win.show_wish_view, wide=True)
         self.btn_hist = self._icon_btn("◷", "Historia ukończonych", self._win.show_history_view)
@@ -341,6 +355,14 @@ class TitleBar(QWidget):
         self.btn_settings = self._icon_btn("⚙", "Ustawienia", self._win.open_settings_dialog)
         self.btn_min = self._icon_btn("–", "Minimalizuj do traya", self._win.hide_to_tray)
         self.btn_close = self._icon_btn("×", "Zamknij aplikację", self._win.force_quit, danger=True)
+
+        self._tab_buttons: list[tuple[str, QPushButton, str, bool]] = [
+            ("list", self.btn_list, EPAM_ACCENT, True),
+            ("dev", self.btn_dev, DEV_ACCENT, True),
+            ("wish", self.btn_wish, WISH_ACCENT, True),
+            ("history", self.btn_hist, TEXT_PRIMARY, False),
+            ("help", self.btn_help, EPAM_ACCENT, False),
+        ]
 
         for btn in (
             self.btn_list,
@@ -355,29 +377,42 @@ class TitleBar(QWidget):
         ):
             layout.addWidget(btn)
 
-    def _icon_btn(self, text: str, tip: str, slot: Any, danger: bool = False, wide: bool = False) -> QPushButton:
-        btn = QPushButton(text)
-        btn.setToolTip(tip)
-        btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn.setFixedSize((35 if len(text) >= 4 else 29) if wide else 22, 24)
+    def _btn_style(self, wide: bool, danger: bool = False, active_color: str | None = None) -> str:
         hover_bg = "#6e2c2c" if danger else "#2d333b"
-        font_sz = "9.5px" if wide else "13px"
-        btn.setStyleSheet(
-            f"""
+        font_sz = "9px" if wide else "13px"
+        fg = active_color if active_color else TEXT_MUTED
+        bg = BG_PANEL if active_color else "transparent"
+        border = f"1px solid {BORDER_SUBTLE}" if active_color else "none"
+        return f"""
             QPushButton {{
-                background: transparent;
-                color: {TEXT_MUTED};
-                border: none;
+                background: {bg};
+                color: {fg};
+                border: {border};
                 border-radius: 5px;
                 font-size: {font_sz};
-                font-weight: 600;
+                font-weight: 700;
+                padding: 0px 2px;
             }}
             QPushButton:hover {{
                 background: {hover_bg};
                 color: {TEXT_PRIMARY};
             }}
-            """
-        )
+        """
+
+    def set_active_view(self, view_name: str) -> None:
+        for name, btn, accent, wide in self._tab_buttons:
+            btn.setStyleSheet(self._btn_style(wide=wide, active_color=accent if name == view_name else None))
+
+    def _icon_btn(self, text: str, tip: str, slot: Any, danger: bool = False, wide: bool = False) -> QPushButton:
+        btn = QPushButton(text)
+        btn.setToolTip(tip)
+        btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        if wide:
+            width = 40 if len(text) >= 5 else (33 if len(text) == 4 else 27)
+        else:
+            width = 21
+        btn.setFixedSize(width, 24)
+        btn.setStyleSheet(self._btn_style(wide=wide, danger=danger))
         btn.clicked.connect(slot)
         return btn
 
@@ -505,23 +540,75 @@ def _dialog_stylesheet() -> str:
     """
 
 
-class TextItemEditDialog(QDialog):
-    """Simple edit dialog for DEV notes and WISH items."""
+def _wish_flag_btn_style(flag: str, active: bool, compact: bool = False) -> str:
+    color = WISH_FLAG_COLORS.get(flag, WISH_ACCENT)
+    pad = "1px 4px" if compact else "2px 7px"
+    font_sz = "9.5px" if compact else "11px"
+    min_w = "18px" if compact else "24px"
+    if active:
+        return (
+            f"QPushButton {{ background: rgba(255, 255, 255, 0.08); color: {color}; "
+            f"border: 1px solid {color}; border-radius: 4px; padding: {pad}; "
+            f"font-size: {font_sz}; font-weight: 700; min-width: {min_w}; }}"
+            f"QPushButton:hover {{ background: rgba(255, 255, 255, 0.14); }}"
+        )
+    return (
+        f"QPushButton {{ background: transparent; color: #5c6673; "
+        f"border: 1px solid {BORDER_SUBTLE}; border-radius: 4px; padding: {pad}; "
+        f"font-size: {font_sz}; font-weight: 600; min-width: {min_w}; }}"
+        f"QPushButton:hover {{ color: {color}; border-color: {color}; }}"
+    )
 
-    def __init__(self, title: str, text: str, parent: QWidget | None = None):
+
+class TextItemEditDialog(QDialog):
+    """Simple edit dialog for DEV notes and WISH items (with optional P/M/S/G flags)."""
+
+    def __init__(
+        self,
+        title: str,
+        text: str,
+        parent: QWidget | None = None,
+        wish_flags: list[str] | None = None,
+    ):
         super().__init__(parent)
         self.setWindowTitle(title)
         self.setMinimumWidth(380)
         self.setStyleSheet(_dialog_stylesheet())
         self.delete_requested = False
+        self._has_flags = wish_flags is not None
+        self._selected_flags: set[str] = set(normalize_wish_flags(wish_flags or []))
+        self._flag_buttons: dict[str, QPushButton] = {}
 
         layout = QVBoxLayout(self)
         self.text_edit = QTextEdit(text)
         self.text_edit.setMinimumHeight(90)
         layout.addWidget(self.text_edit)
 
+        if self._has_flags:
+            flags_row = QHBoxLayout()
+            flags_row.setSpacing(6)
+            lbl = QLabel("Osoby:")
+            lbl.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 11px;")
+            flags_row.addWidget(lbl)
+            for flag in WISH_FLAGS:
+                btn = QPushButton(flag)
+                btn.setCursor(Qt.CursorShape.PointingHandCursor)
+                btn.setAutoDefault(False)
+                btn.setStyleSheet(_wish_flag_btn_style(flag, flag in self._selected_flags))
+                btn.clicked.connect(lambda _=False, f=flag: self._toggle_flag(f))
+                self._flag_buttons[flag] = btn
+                flags_row.addWidget(btn)
+            flags_row.addStretch(1)
+            layout.addLayout(flags_row)
+
+        self.err_lbl = QLabel("")
+        self.err_lbl.setStyleSheet(f"color: {BADGE_OVERDUE}; font-size: 11px;")
+        self.err_lbl.hide()
+        layout.addWidget(self.err_lbl)
+
         btn_row = QHBoxLayout()
         del_btn = QPushButton("Usuń")
+        del_btn.setAutoDefault(False)
         del_btn.setStyleSheet(f"color: {BADGE_OVERDUE}; border-color: rgba(248, 81, 73, 0.45); background: rgba(248, 81, 73, 0.12);")
         del_btn.clicked.connect(self._on_delete)
         btn_row.addWidget(del_btn)
@@ -530,10 +617,38 @@ class TextItemEditDialog(QDialog):
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel
         )
+        save_btn = buttons.button(QDialogButtonBox.StandardButton.Save)
+        if save_btn is not None:
+            save_btn.setText("Zapisz")
+            save_btn.setDefault(True)
+        cancel_btn = buttons.button(QDialogButtonBox.StandardButton.Cancel)
+        if cancel_btn is not None:
+            cancel_btn.setText("Anuluj")
+            cancel_btn.setAutoDefault(False)
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         btn_row.addWidget(buttons)
         layout.addLayout(btn_row)
+
+        QShortcut(QKeySequence("Ctrl+Return"), self, self.accept)
+        QShortcut(QKeySequence("Ctrl+Enter"), self, self.accept)
+        QShortcut(QKeySequence("Ctrl+S"), self, self.accept)
+
+    def _toggle_flag(self, flag: str) -> None:
+        if flag in self._selected_flags:
+            self._selected_flags.discard(flag)
+        else:
+            self._selected_flags.add(flag)
+        btn = self._flag_buttons.get(flag)
+        if btn is not None:
+            btn.setStyleSheet(_wish_flag_btn_style(flag, flag in self._selected_flags))
+
+    def accept(self) -> None:
+        if not self.delete_requested and not self.text_value():
+            self.err_lbl.setText("Treść nie może być pusta.")
+            self.err_lbl.show()
+            return
+        super().accept()
 
     def _on_delete(self) -> None:
         self.delete_requested = True
@@ -542,9 +657,12 @@ class TextItemEditDialog(QDialog):
     def text_value(self) -> str:
         return capitalize_first(self.text_edit.toPlainText())
 
+    def flags_value(self) -> list[str]:
+        return normalize_wish_flags(list(self._selected_flags))
+
 
 class TaskEditDialog(QDialog):
-    """Full desktop editor for tasks (double-click edit, Issue #8, + recurrence, Issue #7)."""
+    """Full desktop editor for tasks (double-click edit, Issue #8, + recurrence, Issue #7/#18)."""
 
     def __init__(self, task: dict[str, Any], tz_name: str, parent: QWidget | None = None):
         super().__init__(parent)
@@ -571,15 +689,16 @@ class TaskEditDialog(QDialog):
 
         dl_row = QHBoxLayout()
         self.deadline_edit = QLineEdit(task.get("deadline") or "")
-        self.deadline_edit.setPlaceholderText("RRRR-MM-DD (puste = brak)")
+        self.deadline_edit.setPlaceholderText("RRRR-MM-DD, DD.MM lub @jutro (puste = brak)")
         dl_row.addWidget(self.deadline_edit, 1)
         b_today = QPushButton("Dziś")
         b_today.clicked.connect(lambda: self.deadline_edit.setText(today_in_tz(self._tz_name).isoformat()))
         b_tmr = QPushButton("Jutro")
-        b_tmr.clicked.connect(lambda: self.deadline_edit.setText((today_in_tz(self._tz_name).fromordinal(today_in_tz(self._tz_name).toordinal() + 1)).isoformat()))
+        b_tmr.clicked.connect(lambda: self.deadline_edit.setText((today_in_tz(self._tz_name) + timedelta(days=1)).isoformat()))
         b_clr = QPushButton("Brak")
         b_clr.clicked.connect(lambda: self.deadline_edit.setText(""))
         for b in (b_today, b_tmr, b_clr):
+            b.setAutoDefault(False)
             b.setStyleSheet("padding: 4px 8px; font-size: 11px;")
             dl_row.addWidget(b)
         form.addRow("Termin:", dl_row)
@@ -596,6 +715,7 @@ class TaskEditDialog(QDialog):
         self.rec_combo.addItem("Co 2 tygodnie", "biweekly")
         self.rec_combo.addItem("Co N tygodni", "every_n_weeks")
         self.rec_combo.addItem("Co N dni", "every_n_days")
+        self._loading_rec = True
         self.rec_combo.currentIndexChanged.connect(self._update_rec_controls)
         _style_combobox(self.rec_combo)
         form.addRow("Powtarzanie:", self.rec_combo)
@@ -624,17 +744,25 @@ class TaskEditDialog(QDialog):
             elif kind == "every_n_days":
                 self.rec_combo.setCurrentIndex(self.rec_combo.findData("every_n_days"))
                 self.rec_spin.setValue(int(existing_rec["interval"]))
-        self._update_rec_controls()
+        self._loading_rec = False
+        self._update_rec_controls(keep_value=True)
 
         layout.addLayout(form)
 
+        self.err_lbl = QLabel("")
+        self.err_lbl.setStyleSheet(f"color: {BADGE_OVERDUE}; font-size: 11px;")
+        self.err_lbl.hide()
+        layout.addWidget(self.err_lbl)
+
         actions = QHBoxLayout()
         del_btn = QPushButton("Usuń")
+        del_btn.setAutoDefault(False)
         del_btn.setStyleSheet(f"color: {BADGE_OVERDUE}; border-color: rgba(248, 81, 73, 0.45); background: rgba(248, 81, 73, 0.12);")
         del_btn.clicked.connect(self._on_delete)
         actions.addWidget(del_btn)
 
         dev_btn = QPushButton("→ DEV")
+        dev_btn.setAutoDefault(False)
         dev_btn.clicked.connect(self._on_move_dev)
         actions.addWidget(dev_btn)
         actions.addStretch(1)
@@ -642,27 +770,70 @@ class TaskEditDialog(QDialog):
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel
         )
+        save_btn = buttons.button(QDialogButtonBox.StandardButton.Save)
+        if save_btn is not None:
+            save_btn.setText("Zapisz")
+            save_btn.setDefault(True)
+        cancel_btn = buttons.button(QDialogButtonBox.StandardButton.Cancel)
+        if cancel_btn is not None:
+            cancel_btn.setText("Anuluj")
+            cancel_btn.setAutoDefault(False)
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         actions.addWidget(buttons)
         layout.addLayout(actions)
 
-    def _update_rec_controls(self) -> None:
+        QShortcut(QKeySequence("Ctrl+Return"), self, self.accept)
+        QShortcut(QKeySequence("Ctrl+Enter"), self, self.accept)
+        QShortcut(QKeySequence("Ctrl+S"), self, self.accept)
+
+    def _update_rec_controls(self, _index: int = 0, keep_value: bool = False) -> None:
         mode = self.rec_combo.currentData()
         show_spin = mode in ("monthly_day", "every_n_weeks", "every_n_days")
         self.rec_param_lbl.setVisible(show_spin)
         self.rec_spin.setVisible(show_spin)
+        preserve = keep_value or getattr(self, "_loading_rec", False)
         if mode == "monthly_day":
             self.rec_param_lbl.setText("Dzień (1–31):")
             self.rec_spin.setRange(1, 31)
-            if self.rec_spin.value() > 31:
+            if not preserve and self.rec_spin.value() > 31:
                 self.rec_spin.setValue(14)
         elif mode == "every_n_weeks":
             self.rec_param_lbl.setText("Co ile tygodni:")
             self.rec_spin.setRange(1, 52)
+            if not preserve:
+                self.rec_spin.setValue(2)
         elif mode == "every_n_days":
             self.rec_param_lbl.setText("Co ile dni:")
             self.rec_spin.setRange(1, 365)
+            if not preserve:
+                self.rec_spin.setValue(3)
+
+    def _parse_deadline_field(self) -> tuple[bool, str | None]:
+        raw = self.deadline_edit.text().strip()
+        if not raw:
+            return True, None
+        dl = normalize_deadline(raw)
+        if dl is not None:
+            return True, dl
+        parsed = parse_deadline_token(raw, today=today_in_tz(self._tz_name))
+        if parsed is not None:
+            return True, parsed
+        return False, None
+
+    def accept(self) -> None:
+        if self.result_action == "save":
+            if not capitalize_first(self.text_edit.toPlainText()):
+                self.err_lbl.setText("Treść zadania nie może być pusta.")
+                self.err_lbl.show()
+                return
+            ok_dl, parsed_dl = self._parse_deadline_field()
+            if not ok_dl:
+                self.err_lbl.setText("Nieprawidłowy termin (użyj np. RRRR-MM-DD, DD.MM lub @jutro).")
+                self.err_lbl.show()
+                return
+            self.deadline_edit.setText(parsed_dl or "")
+        super().accept()
 
     def _on_delete(self) -> None:
         self.result_action = "delete"
@@ -694,10 +865,11 @@ class TaskEditDialog(QDialog):
         return None
 
     def values(self) -> dict[str, Any]:
+        _, parsed_dl = self._parse_deadline_field()
         return {
             "text": capitalize_first(self.text_edit.toPlainText()),
             "list": self.list_combo.currentText(),
-            "deadline": normalize_deadline(self.deadline_edit.text()),
+            "deadline": parsed_dl,
             "remind": self.remind_cb.isChecked(),
             "recurrence": self.build_recurrence(),
         }
@@ -760,9 +932,20 @@ class SettingsDialog(QDialog):
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel
         )
+        save_btn = buttons.button(QDialogButtonBox.StandardButton.Save)
+        if save_btn is not None:
+            save_btn.setText("Zapisz")
+            save_btn.setDefault(True)
+        cancel_btn = buttons.button(QDialogButtonBox.StandardButton.Cancel)
+        if cancel_btn is not None:
+            cancel_btn.setText("Anuluj")
+            cancel_btn.setAutoDefault(False)
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
+
+        QShortcut(QKeySequence("Ctrl+Return"), self, self.accept)
+        QShortcut(QKeySequence("Ctrl+S"), self, self.accept)
 
     def values(self) -> tuple[str, str, str, str, list[str], str]:
         return (
@@ -794,6 +977,12 @@ class TaskOrganizerWindow(QWidget):
         self._modal_depth = 0
         self._rendered_view: str | None = None
         self._pending_issue_note_ids: set[str] = set()
+        self._dirty_save = False
+        self._last_sync_error = ""
+        self._last_issue_reconcile_ts = 0.0
+        self._wish_filter_flags: set[str] = set()
+        self._wish_filter_mode = "or"  # or | and
+        self._draft_wish_flags: set[str] = set()
 
         self._setup_window()
         self._build_ui()
@@ -1029,6 +1218,7 @@ class TaskOrganizerWindow(QWidget):
         self.worker.sync_error.connect(self._on_sync_error)
         self.worker.issue_created.connect(self._on_issue_created)
         self.worker.issue_error.connect(self._on_issue_error)
+        self.worker.issue_state_updated.connect(self._on_issue_state_updated)
         self.worker.update_available.connect(self._on_update_available)
         self.worker.update_checked_none.connect(lambda: self._show_feedback("Masz najnowszą wersję."))
         self.worker.start()
@@ -1127,7 +1317,7 @@ class TaskOrganizerWindow(QWidget):
         self._position_dialog_beside_window(dlg)
 
         def _raise_beside() -> None:
-            if self._modal_depth <= 0:
+            if self._modal_depth <= 0 or not dlg.isVisible():
                 return
             self._position_dialog_beside_window(dlg)
             dlg.raise_()
@@ -1159,9 +1349,15 @@ class TaskOrganizerWindow(QWidget):
         parts = partition_tasks(self.state["tasks"], tz_name=self._tz())
         self.log_btn.setText(f"log ({len(parts['HISTORY'])})")
         self.status_lbl.setText(f"{self._last_sync_label} · {self._last_sync_status}")
+        self.status_lbl.setToolTip(self._last_sync_error or "Synchronizacja GitHub Gist")
 
     def _queue_fetch(self) -> None:
         if not self.config.is_configured:
+            return
+        if self._dirty_save:
+            self._last_sync_status = "zapis..."
+            self._update_footer()
+            self.worker.request_save(self.state, self._mutation_seq)
             return
         self.worker.request_fetch(self._mutation_seq)
 
@@ -1170,39 +1366,68 @@ class TaskOrganizerWindow(QWidget):
         self.state["updated_at"] = utc_now_iso()
         self.render_current_view()
         if self.config.is_configured:
+            self._dirty_save = True
             self._last_sync_status = "zapis..."
             self._update_footer()
             self.worker.request_save(self.state, self._mutation_seq)
         else:
+            self._dirty_save = False
             self._last_sync_status = "lokalnie (brak Gist)"
             self._update_footer()
 
+    def _maybe_reconcile_issues(self) -> None:
+        if not self.config.github_token:
+            return
+        has_candidates = any(
+            not n.get("deleted_at")
+            and n.get("done_at")
+            and n.get("issue_number")
+            and n.get("issue_state") != "closed"
+            for n in (self.state.get("dev_notes") or [])
+        )
+        if not has_candidates:
+            return
+        now_ts = time.monotonic()
+        if now_ts - self._last_issue_reconcile_ts < ISSUE_RECONCILE_INTERVAL_SEC:
+            return
+        self._last_issue_reconcile_ts = now_ts
+        self.worker.request_reconcile_issues(self.state)
+
     def manual_refresh(self) -> None:
-        self._last_sync_status = "odświeżam..."
+        if self._dirty_save and self.config.is_configured:
+            self._last_sync_status = "zapis..."
+        else:
+            self._last_sync_status = "odświeżam..."
         self._update_footer()
         self._queue_fetch()
 
     def _on_fetched(self, remote_state: dict[str, Any], seq: int) -> None:
         if seq != self._mutation_seq:
             return
-        self.state = merge_states(self.state, remote_state) if self._mutation_seq > 0 else remote_state
-        if ensure_recurring_series(self.state):
+        self.state = merge_states(self.state, remote_state) if (self._mutation_seq > 0 or self._dirty_save) else remote_state
+        if ensure_recurring_series(self.state) or self._dirty_save:
             self._commit_mutation()
             return
+        self._last_sync_error = ""
         self._last_sync_label = datetime.now().strftime("%H:%M:%S")
         self._last_sync_status = "OK"
         self.render_current_view()
+        self._maybe_reconcile_issues()
 
     def _on_saved(self, merged_state: dict[str, Any], seq: int) -> None:
         if seq != self._mutation_seq:
             return
         self.state = merged_state
+        self._dirty_save = False
+        self._last_sync_error = ""
         self._last_sync_label = datetime.now().strftime("%H:%M:%S")
         self._last_sync_status = "OK"
         self.render_current_view()
+        self._maybe_reconcile_issues()
 
     def _on_sync_error(self, msg: str) -> None:
-        self._last_sync_status = "błąd"
+        self._last_sync_error = msg
+        self._last_sync_status = "błąd zapisu" if self._dirty_save else "błąd"
         self._update_footer()
         self._show_feedback(msg[:120], error=True)
 
@@ -1212,10 +1437,26 @@ class TaskOrganizerWindow(QWidget):
             if note["id"] == note_id:
                 note["issue_number"] = issue_num
                 note["issue_url"] = issue_url
+                note["issue_state"] = "open"
                 note["updated_at"] = utc_now_iso()
                 break
         self._show_feedback(f"Utworzono Issue #{issue_num}")
         self._commit_mutation()
+
+    def _on_issue_state_updated(self, note_id: str, new_state: str) -> None:
+        changed = False
+        for note in self.state["dev_notes"]:
+            if note["id"] == note_id and note.get("issue_state") != new_state:
+                note["issue_state"] = new_state
+                note["updated_at"] = utc_now_iso()
+                changed = True
+                break
+        if changed:
+            if new_state == "closed":
+                self._show_feedback("Zamknięto GitHub Issue")
+            self._commit_mutation()
+        elif self._current_view == "dev":
+            self.render_current_view()
 
     def _on_issue_error(self, note_id: str, msg: str) -> None:
         self._pending_issue_note_ids.discard(note_id)
@@ -1250,7 +1491,7 @@ class TaskOrganizerWindow(QWidget):
         msg.setDefaultButton(QMessageBox.StandardButton.Yes)
         msg.setStyleSheet(_dialog_stylesheet())
         reply = self._exec_modal_dialog(msg)
-        if reply != QMessageBox.StandardButton.Yes:
+        if int(reply) != int(QMessageBox.StandardButton.Yes):
             return
         try:
             exe_path = Path(sys.executable).resolve()
@@ -1366,6 +1607,7 @@ class TaskOrganizerWindow(QWidget):
             self._render_help_view()
             self._restore_scroll_later(self.aux_scroll, 0)
         self._rendered_view = self._current_view
+        self.title_bar.set_active_view(self._current_view)
         self._update_footer()
 
     def _render_task_section(
@@ -1561,10 +1803,13 @@ class TaskOrganizerWindow(QWidget):
             actions.addWidget(edit_btn)
 
             if note.get("issue_number"):
-                issue_lbl = QPushButton(f"Issue #{note['issue_number']}")
+                is_closed = note.get("issue_state") == "closed"
+                issue_lbl = QPushButton(f"Issue #{note['issue_number']}" + (" ✓" if is_closed else ""))
                 issue_lbl.setFocusPolicy(Qt.FocusPolicy.NoFocus)
                 issue_lbl.setCursor(Qt.CursorShape.PointingHandCursor)
-                issue_lbl.setStyleSheet(f"background: transparent; border: none; color: {EPAM_TEXT}; font-size: 10px;")
+                issue_lbl.setToolTip("Zamknięte na GitHub" if is_closed else "Otwarte na GitHub")
+                issue_color = "#7cc593" if is_closed else EPAM_TEXT
+                issue_lbl.setStyleSheet(f"background: transparent; border: none; color: {issue_color}; font-size: 10px;")
                 url = note.get("issue_url") or ""
                 issue_lbl.clicked.connect(lambda _=False, u=url: webbrowser.open(u) if u else None)
                 actions.addWidget(issue_lbl)
@@ -1583,40 +1828,131 @@ class TaskOrganizerWindow(QWidget):
             self.aux_layout.addWidget(card)
         self.aux_layout.addStretch(1)
 
+    def _toggle_wish_filter_flag(self, flag: str) -> None:
+        if flag == "ALL":
+            self._wish_filter_flags.clear()
+        elif flag in self._wish_filter_flags:
+            self._wish_filter_flags.discard(flag)
+        else:
+            self._wish_filter_flags.add(flag)
+        self.render_current_view()
+
+    def _toggle_wish_filter_mode(self) -> None:
+        self._wish_filter_mode = "and" if self._wish_filter_mode == "or" else "or"
+        self.render_current_view()
+
+    def _toggle_wish_flag(self, wid: str, flag: str) -> None:
+        for item in self.state.setdefault("wish_items", []):
+            if item["id"] == wid:
+                cur = set(normalize_wish_flags(item.get("flags")))
+                if flag in cur:
+                    cur.discard(flag)
+                else:
+                    cur.add(flag)
+                item["flags"] = normalize_wish_flags(list(cur))
+                item["updated_at"] = utc_now_iso()
+                self._commit_mutation()
+                return
+
     def _render_wish_view(self) -> None:
         _clear_layout(self.aux_layout)
         hdr = QLabel("LISTA MARZEŃ (WISH)")
         hdr.setStyleSheet(f"color: {WISH_ACCENT}; font-size: 10px; font-weight: 700; letter-spacing: 1px;")
         self.aux_layout.addWidget(hdr)
 
-        wishes = [w for w in self.state.setdefault("wish_items", []) if not w.get("deleted_at")]
-        wishes.sort(key=lambda w: w.get("created_at") or "", reverse=True)
+        # Compact filter bar for P/M/S/G + LUB/I mode (Issue #17)
+        filter_row = QHBoxLayout()
+        filter_row.setSpacing(4)
+        all_active = len(self._wish_filter_flags) == 0
+        all_btn = QPushButton("Wszystkie")
+        all_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        all_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        all_btn.setStyleSheet(
+            f"QPushButton {{ background: {'rgba(227, 179, 65, 0.16)' if all_active else 'transparent'}; "
+            f"color: {WISH_ACCENT if all_active else TEXT_MUTED}; "
+            f"border: 1px solid {WISH_ACCENT if all_active else BORDER_SUBTLE}; "
+            "border-radius: 4px; padding: 2px 6px; font-size: 10px; font-weight: 600; }}"
+        )
+        all_btn.clicked.connect(lambda: self._toggle_wish_filter_flag("ALL"))
+        filter_row.addWidget(all_btn)
+
+        for flag in WISH_FLAGS:
+            fb = QPushButton(flag)
+            fb.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            fb.setCursor(Qt.CursorShape.PointingHandCursor)
+            fb.setStyleSheet(_wish_flag_btn_style(flag, flag in self._wish_filter_flags))
+            fb.clicked.connect(lambda _=False, f=flag: self._toggle_wish_filter_flag(f))
+            filter_row.addWidget(fb)
+
+        if len(self._wish_filter_flags) >= 2:
+            mode_lbl = "LUB" if self._wish_filter_mode == "or" else "I"
+            mode_btn = QPushButton(mode_lbl)
+            mode_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            mode_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            mode_btn.setToolTip("Przełącz tryb łączenia filtrów: LUB (dowolna) / I (wszystkie wybrane)")
+            mode_btn.setStyleSheet(
+                f"QPushButton {{ background: {'rgba(227, 179, 65, 0.22)' if self._wish_filter_mode == 'and' else BG_PANEL}; "
+                f"color: {TEXT_PRIMARY}; border: 1px solid {WISH_ACCENT if self._wish_filter_mode == 'and' else BORDER_SUBTLE}; "
+                "border-radius: 4px; padding: 2px 6px; font-size: 10px; font-weight: 700; }}"
+            )
+            mode_btn.clicked.connect(self._toggle_wish_filter_mode)
+            filter_row.addWidget(mode_btn)
+
+        filter_row.addStretch(1)
+        self.aux_layout.addLayout(filter_row)
+
+        all_wishes = [w for w in self.state.setdefault("wish_items", []) if not w.get("deleted_at")]
+        all_wishes.sort(key=lambda w: w.get("created_at") or "", reverse=True)
+        wishes = [w for w in all_wishes if matches_wish_filter(w, self._wish_filter_flags, self._wish_filter_mode)]
         if not wishes:
-            empty = QLabel("Brak marzeń na liście. Wpisz poniżej albo użyj: +w <treść>")
+            msg = (
+                "Brak marzeń pasujących do wybranego filtra."
+                if all_wishes and self._wish_filter_flags
+                else "Brak marzeń na liście. Wpisz poniżej albo użyj: +w <treść> #PM"
+            )
+            empty = QLabel(msg)
             empty.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 11px; padding: 8px 0;")
             empty.setWordWrap(True)
             self.aux_layout.addWidget(empty)
         for item in wishes:
             card = QFrame()
             card.setStyleSheet(f"QFrame {{ background: {BG_PANEL}; border: 1px solid {BORDER_SUBTLE}; border-radius: 6px; }}")
-            hl = QHBoxLayout(card)
-            hl.setContentsMargins(8, 6, 6, 6)
-            hl.setSpacing(6)
+            vl = QVBoxLayout(card)
+            vl.setContentsMargins(8, 6, 6, 5)
+            vl.setSpacing(4)
+
+            top = QHBoxLayout()
+            top.setSpacing(6)
             lbl = DoubleClickLabel(item["text"])
             lbl.setWordWrap(True)
             lbl.setCursor(Qt.CursorShape.IBeamCursor)
             lbl.setToolTip("Kliknij dwukrotnie, aby edytować")
             lbl.setStyleSheet(f"color: {TEXT_PRIMARY}; font-size: 12px; border: none; background: transparent;")
             lbl.double_clicked.connect(lambda wid=item["id"]: self._edit_wish_item(wid))
-            hl.addWidget(lbl, 1, Qt.AlignmentFlag.AlignVCenter)
+            top.addWidget(lbl, 1, Qt.AlignmentFlag.AlignVCenter)
 
             edit_btn = self._small_btn("✎", lambda _=False, wid=item["id"]: self._edit_wish_item(wid))
             edit_btn.setToolTip("Edytuj")
-            hl.addWidget(edit_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+            top.addWidget(edit_btn, 0, Qt.AlignmentFlag.AlignVCenter)
 
             del_btn = self._small_btn("✕", lambda _=False, wid=item["id"]: self._delete_wish_item(wid))
             del_btn.setToolTip("Usuń")
-            hl.addWidget(del_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+            top.addWidget(del_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+            vl.addLayout(top)
+
+            flags_set = set(normalize_wish_flags(item.get("flags")))
+            pill_row = QHBoxLayout()
+            pill_row.setSpacing(4)
+            for flag in WISH_FLAGS:
+                pbtn = QPushButton(flag)
+                pbtn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+                pbtn.setCursor(Qt.CursorShape.PointingHandCursor)
+                pbtn.setToolTip(f"Przełącz flagę {flag}")
+                pbtn.setStyleSheet(_wish_flag_btn_style(flag, flag in flags_set, compact=True))
+                pbtn.clicked.connect(lambda _=False, wid=item["id"], f=flag: self._toggle_wish_flag(wid, f))
+                pill_row.addWidget(pbtn)
+            pill_row.addStretch(1)
+            vl.addLayout(pill_row)
 
             self.aux_layout.addWidget(card)
         self.aux_layout.addStretch(1)
@@ -1667,7 +2003,7 @@ class TaskOrganizerWindow(QWidget):
             "+e <treść> [@termin] [!] — dodaj do EPAM (! = push na Android)",
             "+p <treść> [@termin] [!] — dodaj do PRIV (aliasy: +, dodaj)",
             "+d <treść> — dodaj notatkę rozwojową DEV",
-            "+w <treść> — dodaj marzenie do listy WISH",
+            "+w <treść> [#P/#M/#PM] — dodaj marzenie do WISH z opcjonalnymi flagami",
             "ok <nr> (lub <nr> ok) — przekreśl / cofnij ukończenie",
             "przyp <nr> (lub <nr> przyp) — włącz / wyłącz push",
             "Komendy z numerem działają w obu kolejnościach (np. 4 ok, 4 usun)",
@@ -1741,14 +2077,20 @@ class TaskOrganizerWindow(QWidget):
             first_token = stripped.split(maxsplit=1)[0].lower()
             if act == "add" and first_token in ("+", "dodaj"):
                 rest = stripped.split(maxsplit=1)[1].strip() if " " in stripped else ""
-                body = capitalize_first(rest)
+                body_raw, flags = extract_wish_flags_from_text(rest)
+                body = capitalize_first(body_raw)
                 if body:
-                    self.state.setdefault("wish_items", []).append(make_wish_item(body))
+                    merged_flags = normalize_wish_flags(flags or list(self._wish_filter_flags))
+                    self.state.setdefault("wish_items", []).append(make_wish_item(body, flags=merged_flags))
                     self._commit_mutation()
                 return
             if act == "error" and str(args.get("message", "")).startswith("Nieznana komenda:"):
-                self.state.setdefault("wish_items", []).append(make_wish_item(capitalize_first(stripped)))
-                self._commit_mutation()
+                body_raw, flags = extract_wish_flags_from_text(stripped)
+                body = capitalize_first(body_raw)
+                if body:
+                    merged_flags = normalize_wish_flags(flags or list(self._wish_filter_flags))
+                    self.state.setdefault("wish_items", []).append(make_wish_item(body, flags=merged_flags))
+                    self._commit_mutation()
                 return
 
         if act == "empty":
@@ -1791,7 +2133,9 @@ class TaskOrganizerWindow(QWidget):
             self._commit_mutation()
             return
         if act == "add_wish":
-            self.state.setdefault("wish_items", []).append(make_wish_item(args["text"]))
+            self.state.setdefault("wish_items", []).append(
+                make_wish_item(args["text"], flags=args.get("flags"))
+            )
             self._current_view = "wish"
             self._commit_mutation()
             return
@@ -1809,10 +2153,7 @@ class TaskOrganizerWindow(QWidget):
                 return
             now = utc_now_iso()
             if act == "done":
-                task["done_at"] = None if task.get("done_at") else now
-                task["updated_at"] = now
-                if task["done_at"]:
-                    ensure_recurring_series(self.state)
+                handle_recurring_toggle_done(self.state, task, now_iso=now)
             elif act == "toggle_remind":
                 task["remind"] = not bool(task.get("remind"))
                 task["updated_at"] = now
@@ -1868,20 +2209,20 @@ class TaskOrganizerWindow(QWidget):
     def _toggle_task_done_by_id(self, tid: str) -> None:
         for task in self.state["tasks"]:
             if task["id"] == tid:
-                now = utc_now_iso()
-                task["done_at"] = None if task.get("done_at") else now
-                task["updated_at"] = now
-                if task["done_at"]:
-                    ensure_recurring_series(self.state)
+                handle_recurring_toggle_done(self.state, task, now_iso=utc_now_iso())
                 self._commit_mutation()
                 return
 
     def _open_task_edit_dialog(self, tid: str) -> None:
+        snapshot = next((t for t in self.state["tasks"] if t["id"] == tid and not t.get("deleted_at")), None)
+        if snapshot is None:
+            return
+        dlg = TaskEditDialog(copy.deepcopy(snapshot), self._tz(), None)
+        if int(self._exec_modal_dialog(dlg)) != int(QDialog.DialogCode.Accepted):
+            return
+        # Re-lookup live task dict after modal returns in case a background sync replaced self.state (Issue #15).
         task = next((t for t in self.state["tasks"] if t["id"] == tid and not t.get("deleted_at")), None)
         if task is None:
-            return
-        dlg = TaskEditDialog(task, self._tz(), None)
-        if self._exec_modal_dialog(dlg) != QDialog.DialogCode.Accepted:
             return
         now = utc_now_iso()
         if dlg.result_action == "delete":
@@ -1939,15 +2280,22 @@ class TaskOrganizerWindow(QWidget):
                 now = utc_now_iso()
                 note["done_at"] = None if note.get("done_at") else now
                 note["updated_at"] = now
+                if note.get("issue_number") and self.config.github_token:
+                    target_state = "closed" if note["done_at"] else "open"
+                    self.worker.request_set_issue_state(note["id"], int(note["issue_number"]), target_state)
                 self._commit_mutation()
                 return
 
     def _edit_dev_note(self, nid: str) -> None:
+        snapshot = next((n for n in self.state["dev_notes"] if n["id"] == nid and not n.get("deleted_at")), None)
+        if snapshot is None:
+            return
+        dlg = TextItemEditDialog("Edytuj notatkę DEV", snapshot["text"], None)
+        if int(self._exec_modal_dialog(dlg)) != int(QDialog.DialogCode.Accepted):
+            return
+        # Re-lookup live note dict after modal returns (Issue #15).
         note = next((n for n in self.state["dev_notes"] if n["id"] == nid and not n.get("deleted_at")), None)
         if note is None:
-            return
-        dlg = TextItemEditDialog("Edytuj notatkę DEV", note["text"], None)
-        if self._exec_modal_dialog(dlg) != QDialog.DialogCode.Accepted:
             return
         now = utc_now_iso()
         if dlg.delete_requested:
@@ -1974,11 +2322,20 @@ class TaskOrganizerWindow(QWidget):
 
     def _edit_wish_item(self, wid: str) -> None:
         wishes = self.state.setdefault("wish_items", [])
-        item = next((w for w in wishes if w["id"] == wid and not w.get("deleted_at")), None)
-        if item is None:
+        snapshot = next((w for w in wishes if w["id"] == wid and not w.get("deleted_at")), None)
+        if snapshot is None:
             return
-        dlg = TextItemEditDialog("Edytuj marzenie (WISH)", item["text"], None)
-        if self._exec_modal_dialog(dlg) != QDialog.DialogCode.Accepted:
+        dlg = TextItemEditDialog(
+            "Edytuj marzenie (WISH)",
+            snapshot["text"],
+            None,
+            wish_flags=normalize_wish_flags(snapshot.get("flags")),
+        )
+        if int(self._exec_modal_dialog(dlg)) != int(QDialog.DialogCode.Accepted):
+            return
+        # Re-lookup live wish dict after modal returns (Issue #15).
+        item = next((w for w in self.state.setdefault("wish_items", []) if w["id"] == wid and not w.get("deleted_at")), None)
+        if item is None:
             return
         now = utc_now_iso()
         if dlg.delete_requested:
@@ -1991,6 +2348,7 @@ class TaskOrganizerWindow(QWidget):
             self._show_feedback("Treść nie może być pusta", error=True)
             return
         item["text"] = txt
+        item["flags"] = dlg.flags_value()
         item["updated_at"] = now
         self._commit_mutation()
 
@@ -2018,7 +2376,7 @@ class TaskOrganizerWindow(QWidget):
 
     def open_settings_dialog(self) -> None:
         dlg = SettingsDialog(self.config, self.state.get("settings") or {}, None)
-        if self._exec_modal_dialog(dlg) != QDialog.DialogCode.Accepted:
+        if int(self._exec_modal_dialog(dlg)) != int(QDialog.DialogCode.Accepted):
             return
         token, gist_id, repo, screen_name, remind_hours, tz_name = dlg.values()
         old_screen = self.config.screen_name
@@ -2074,15 +2432,17 @@ class TaskOrganizerWindow(QWidget):
             self.hide_to_tray()
 
     def force_quit(self) -> None:
-        """Stop timers, hide tray, stop HTTP thread cleanly (fallback terminate), exit process."""
+        """Stop timers, flush any pending save, hide tray, stop HTTP thread cleanly, exit process."""
         if self._quitting:
             return
         self._quitting = True
         for timer in (self._sync_timer, self._topmost_timer, self._screen_timer, self._midnight_timer):
             timer.stop()
         self.tray.hide()
-        self.worker.stop()
-        if not self.worker.wait(1200):
+        flush = self._dirty_save and self.config.is_configured
+        self.worker.stop(flush_save=flush)
+        wait_ms = 3500 if flush else 1200
+        if not self.worker.wait(wait_ms):
             self.worker.terminate()
             self.worker.wait(300)
         app = QApplication.instance()

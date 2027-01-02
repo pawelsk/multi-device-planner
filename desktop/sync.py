@@ -258,6 +258,113 @@ class GitHubIssuesClient:
             "html_url": resp.get("html_url"),
         }
 
+    def set_issue_state(
+        self,
+        issue_number: int,
+        state: str,
+        state_reason: str | None = None,
+    ) -> dict[str, Any]:
+        """Close or reopen a GitHub Issue (state: 'closed' | 'open')."""
+        if not self.token:
+            raise RuntimeError("Brak github_token w konfiguracji")
+        if "/" not in self.repo:
+            raise RuntimeError("Nieprawidłowa nazwa repo (wymagany format owner/repo)")
+        target = state.strip().lower()
+        if target not in ("open", "closed"):
+            raise ValueError(f"Nieprawidłowy stan issue: {state}")
+        owner, repo_name = self.repo.split("/", 1)
+        url = (
+            f"{GITHUB_API_BASE}/repos/{urllib.parse.quote(owner)}/"
+            f"{urllib.parse.quote(repo_name)}/issues/{int(issue_number)}"
+        )
+        payload: dict[str, Any] = {"state": target}
+        if target == "closed":
+            payload["state_reason"] = state_reason or "completed"
+        elif state_reason:
+            payload["state_reason"] = state_reason
+        _, resp = _http_json("PATCH", url, token=self.token, body=payload, timeout=self.timeout)
+        return {
+            "number": (resp or {}).get("number", int(issue_number)),
+            "state": (resp or {}).get("state", target),
+            "html_url": (resp or {}).get("html_url"),
+        }
+
+    def list_open_issue_numbers(self, label: str | None = None) -> set[int]:
+        """Fetch open non-PR issue numbers for periodic reconciliation."""
+        if not self.token:
+            raise RuntimeError("Brak github_token w konfiguracji")
+        if "/" not in self.repo:
+            raise RuntimeError("Nieprawidłowa nazwa repo (wymagany format owner/repo)")
+        owner, repo_name = self.repo.split("/", 1)
+        params: dict[str, str] = {"state": "open", "per_page": "100"}
+        if label:
+            params["labels"] = label
+        query = urllib.parse.urlencode(params)
+        url = (
+            f"{GITHUB_API_BASE}/repos/{urllib.parse.quote(owner)}/"
+            f"{urllib.parse.quote(repo_name)}/issues?{query}"
+        )
+        open_nums: set[int] = set()
+        page = 1
+        while page <= 5:
+            paged_url = f"{url}&page={page}"
+            _, data = _http_json("GET", paged_url, token=self.token, timeout=self.timeout)
+            if not isinstance(data, list) or not data:
+                break
+            for item in data:
+                if not isinstance(item, dict) or "pull_request" in item:
+                    continue
+                num = item.get("number")
+                if isinstance(num, int) and not isinstance(num, bool):
+                    open_nums.add(num)
+            if len(data) < 100:
+                break
+            page += 1
+        return open_nums
+
+
+def reconcile_done_dev_issues(
+    state: dict[str, Any],
+    issues_client: GitHubIssuesClient,
+) -> tuple[list[tuple[str, str]], list[str]]:
+    """Close open GitHub Issues for DEV notes marked done (Issue #16).
+
+    Returns (updated_pairs, errors) where updated_pairs is a list of (note_id, 'closed').
+    Never reopens already-closed issues unexpectedly.
+    """
+    candidates = [
+        n
+        for n in (state.get("dev_notes") or [])
+        if not n.get("deleted_at")
+        and n.get("done_at")
+        and n.get("issue_number")
+        and n.get("issue_state") != "closed"
+    ]
+    if not candidates:
+        return [], []
+
+    updated: list[tuple[str, str]] = []
+    errors: list[str] = []
+    try:
+        open_numbers = issues_client.list_open_issue_numbers()
+    except Exception as exc:
+        return [], [str(exc)]
+
+    for note in candidates:
+        issue_num = int(note["issue_number"])
+        note_id = str(note["id"])
+        if issue_num in open_numbers:
+            try:
+                issues_client.set_issue_state(issue_num, "closed")
+                note["issue_state"] = "closed"
+                updated.append((note_id, "closed"))
+            except Exception as exc:
+                errors.append(f"Issue #{issue_num}: {exc}")
+        else:
+            note["issue_state"] = "closed"
+            updated.append((note_id, "closed"))
+    return updated, errors
+
 
 def parse_semver(version: str) -> tuple[int, ...]:
     """Extract numeric version tuple (e.g. 'v3.1.2' -> (3, 1, 2))."""

@@ -9,6 +9,7 @@
   const DEFAULT_TIMEZONE = "Europe/Warsaw";
   const DEFAULT_REMIND_HOURS = ["09:05", "21:05"];
   const VALID_LISTS = ["EPAM", "PRIV"];
+  const WISH_FLAGS = ["P", "M", "S", "G"];
   const VALID_RECURRENCE_KINDS = ["monthly_last_day", "monthly_day", "every_n_days", "every_n_weeks"];
   const TOMBSTONE_RETENTION_DAYS = 30;
   const SENT_SLOT_RETENTION_DAYS = 14;
@@ -265,9 +266,12 @@
       return { action: "add_dev", args: { text: body } };
     }
     if (cmd === "+w" || cmd === "wish+") {
-      const body = capitalizeFirst(rest);
+      const exW = extractWishFlagsFromText(rest);
+      const body = capitalizeFirst(exW.text);
       if (!body) return { action: "error", args: { message: "Podaj treść marzenia po +w" } };
-      return { action: "add_wish", args: { text: body } };
+      const args = { text: body };
+      if (exW.flags.length) args.flags = exW.flags;
+      return { action: "add_wish", args };
     }
     if (["ok", "done", "zrobione"].includes(cmd)) {
       const idx = parseInt(rest, 10);
@@ -362,7 +366,14 @@
     };
     const rec = normalizeRecurrence(raw.recurrence);
     if (rec) task.recurrence = rec;
+    if (raw.superseded) task.superseded = true;
     return task;
+  }
+
+  function normalizeIssueState(value) {
+    if (typeof value !== "string") return null;
+    const low = value.trim().toLowerCase();
+    return low === "open" || low === "closed" ? low : null;
   }
 
   function normalizeDevNote(raw) {
@@ -370,7 +381,7 @@
     if (typeof raw === "string") {
       const text = raw.trim();
       if (!text) return null;
-      return { id: uuid(), text, created_at: now, updated_at: now, done_at: null, deleted_at: null, issue_number: null, issue_url: null };
+      return { id: uuid(), text, created_at: now, updated_at: now, done_at: null, deleted_at: null, issue_number: null, issue_url: null, issue_state: null };
     }
     if (!raw || typeof raw !== "object") return null;
     const text = String(raw.text || "").trim();
@@ -388,8 +399,52 @@
       done_at: raw.done_at ? String(raw.done_at).trim() : null,
       deleted_at: raw.deleted_at ? String(raw.deleted_at).trim() : null,
       issue_number: issueNum,
-      issue_url: raw.issue_url ? String(raw.issue_url).trim() : null
+      issue_url: raw.issue_url ? String(raw.issue_url).trim() : null,
+      issue_state: normalizeIssueState(raw.issue_state)
     };
+  }
+
+  const WISH_FLAG_TOKEN_RE = /(^|\s)#([pmsgPMSG](?:,?[pmsgPMSG])*)(?=$|\s)/g;
+
+  function normalizeWishFlags(raw) {
+    if (!raw) return [];
+    const found = new Set();
+    if (typeof raw === "string") {
+      for (const ch of raw.toUpperCase()) {
+        if (WISH_FLAGS.includes(ch)) found.add(ch);
+      }
+    } else if (Array.isArray(raw) || raw instanceof Set) {
+      for (const item of raw) {
+        if (typeof item === "string") {
+          for (const ch of item.toUpperCase()) {
+            if (WISH_FLAGS.includes(ch)) found.add(ch);
+          }
+        }
+      }
+    }
+    return WISH_FLAGS.filter((f) => found.has(f));
+  }
+
+  function extractWishFlagsFromText(text) {
+    const found = [];
+    const cleaned = String(text || "")
+      .replace(WISH_FLAG_TOKEN_RE, (_full, prefix, group) => {
+        for (const ch of String(group).toUpperCase().replace(/,/g, "")) {
+          found.push(ch);
+        }
+        return prefix || " ";
+      })
+      .replace(/\s+/g, " ")
+      .trim();
+    return { text: cleaned, flags: normalizeWishFlags(found) };
+  }
+
+  function matchesWishFilter(item, selectedFlags, mode) {
+    const filt = normalizeWishFlags(selectedFlags ? Array.from(selectedFlags) : []);
+    if (!filt.length) return true;
+    const itemFlags = new Set(normalizeWishFlags(item && item.flags));
+    if (mode === "and") return filt.every((f) => itemFlags.has(f));
+    return filt.some((f) => itemFlags.has(f));
   }
 
   function normalizeWishItem(raw) {
@@ -397,7 +452,7 @@
     if (typeof raw === "string") {
       const text = raw.trim();
       if (!text) return null;
-      return { id: uuid(), text, created_at: now, updated_at: now, deleted_at: null };
+      return { id: uuid(), text, flags: [], created_at: now, updated_at: now, deleted_at: null };
     }
     if (!raw || typeof raw !== "object") return null;
     const text = String(raw.text || "").trim();
@@ -407,6 +462,7 @@
     return {
       id: String(raw.id || uuid()),
       text,
+      flags: normalizeWishFlags(raw.flags),
       created_at: createdAt,
       updated_at: updatedAt,
       deleted_at: raw.deleted_at ? String(raw.deleted_at).trim() : null
@@ -549,6 +605,9 @@
       }
       if (winner.issue_number === null && loser.issue_number !== null) winner.issue_number = loser.issue_number;
       if (!winner.issue_url && loser.issue_url) winner.issue_url = loser.issue_url;
+      if (winner.issue_state === null && loser.issue_state !== null && Boolean(winner.done_at) === Boolean(loser.done_at)) {
+        winner.issue_state = loser.issue_state;
+      }
       noteMap.set(item.id, winner);
     }
 
@@ -634,10 +693,13 @@
     const defs = Array.isArray(seriesDefs) ? seriesDefs : DEFAULT_RECURRING_SERIES;
     if (!Array.isArray(state.tasks)) state.tasks = [];
     const tasks = state.tasks;
-    const existingIds = new Set(tasks.map((t) => String(t.id || "")).filter(Boolean));
+    const byId = new Map();
+    for (const t of tasks) {
+      if (t && t.id) byId.set(String(t.id), t);
+    }
     let changed = false;
 
-    function buildInstance(spec, deadlineStr, isInitial) {
+    function buildRecObj(spec) {
       const rec = {
         series_key: spec.series_key,
         kind: spec.kind,
@@ -645,6 +707,10 @@
       };
       if (spec.kind === "monthly_day") rec.day = Number(spec.day);
       else if (spec.kind === "every_n_days" || spec.kind === "every_n_weeks") rec.interval = Number(spec.interval);
+      return rec;
+    }
+
+    function buildInstance(spec, deadlineStr, isInitial) {
       const ts = isInitial ? SEED_TIMESTAMP : utcNowIso();
       return {
         id: `recurring-${spec.series_key}-${deadlineStr}`,
@@ -657,7 +723,45 @@
         done_at: null,
         deleted_at: null,
         order: null,
-        recurrence: rec
+        recurrence: buildRecObj(spec)
+      };
+    }
+
+    function spawnOrRevive(spec, deadlineStr, isInitial) {
+      const newId = `recurring-${spec.series_key}-${deadlineStr}`;
+      const existing = byId.get(newId);
+      if (!existing) {
+        const inst = buildInstance(spec, deadlineStr, isInitial);
+        tasks.push(inst);
+        byId.set(newId, inst);
+        return true;
+      }
+      if (existing.deleted_at && existing.superseded) {
+        existing.list = spec.list === "EPAM" ? "EPAM" : "PRIV";
+        existing.text = spec.text;
+        existing.deadline = deadlineStr;
+        existing.remind = Boolean(spec.remind !== false);
+        existing.recurrence = buildRecObj(spec);
+        existing.done_at = null;
+        existing.deleted_at = null;
+        delete existing.superseded;
+        existing.updated_at = utcNowIso();
+        return true;
+      }
+      return false;
+    }
+
+    function specFromLatest(key, latest, fallback) {
+      const rec = latest.recurrence;
+      return {
+        series_key: key,
+        list: latest.list || (fallback && fallback.list) || "PRIV",
+        text: latest.text || (fallback && fallback.text) || "",
+        kind: rec.kind,
+        end_date: rec.end_date || null,
+        day: rec.day || (fallback && fallback.day) || 1,
+        interval: rec.interval || (fallback && fallback.interval) || 1,
+        remind: latest.remind !== undefined ? latest.remind : (fallback ? fallback.remind : true)
       };
     }
 
@@ -665,14 +769,9 @@
     for (const spec of defs) {
       const key = spec.series_key;
       knownKeys.add(key);
-      const seriesTasks = tasks.filter((t) => getSeriesKey(t) === key);
+      const seriesTasks = tasks.filter((t) => getSeriesKey(t) === key && !(t.deleted_at && t.superseded));
       if (!seriesTasks.length) {
-        const newId = `recurring-${key}-${spec.start_date}`;
-        if (!existingIds.has(newId)) {
-          tasks.push(buildInstance(spec, spec.start_date, true));
-          existingIds.add(newId);
-          changed = true;
-        }
+        if (spawnOrRevive(spec, spec.start_date, true)) changed = true;
         continue;
       }
       if (seriesTasks.some((t) => !t.deleted_at && !t.done_at)) continue;
@@ -684,12 +783,7 @@
       if (latest.deleted_at || !latest.done_at || !latest.deadline) continue;
       const nxt = nextRecurrenceDate(latest.deadline, latest.recurrence);
       if (nxt) {
-        const newId = `recurring-${key}-${nxt}`;
-        if (!existingIds.has(newId)) {
-          tasks.push(buildInstance(spec, nxt, false));
-          existingIds.add(newId);
-          changed = true;
-        }
+        if (spawnOrRevive(specFromLatest(key, latest, spec), nxt, false)) changed = true;
       }
     }
 
@@ -701,7 +795,8 @@
     }
     const tzName = (state.settings && state.settings.timezone) || DEFAULT_TIMEZONE;
     for (const key of Array.from(customKeys).sort()) {
-      const seriesTasks = tasks.filter((t) => getSeriesKey(t) === key);
+      const seriesTasks = tasks.filter((t) => getSeriesKey(t) === key && !(t.deleted_at && t.superseded));
+      if (!seriesTasks.length) continue;
       if (seriesTasks.some((t) => !t.deleted_at && !t.done_at)) continue;
       seriesTasks.sort((a, b) => {
         const cmpDl = (b.deadline || "").localeCompare(a.deadline || "");
@@ -713,24 +808,36 @@
       const baseDate = latest.deadline || isoToLocalDateStr(latest.done_at, tzName) || todayDateStr(tzName);
       const nxt = nextRecurrenceDate(baseDate, rec);
       if (nxt) {
-        const newId = `recurring-${key}-${nxt}`;
-        if (!existingIds.has(newId)) {
-          tasks.push(buildInstance({
-            series_key: key,
-            list: latest.list,
-            text: latest.text,
-            kind: rec.kind,
-            end_date: rec.end_date,
-            day: rec.day || 1,
-            interval: rec.interval || 1,
-            remind: latest.remind
-          }, nxt, false));
-          existingIds.add(newId);
-          changed = true;
-        }
+        if (spawnOrRevive(specFromLatest(key, latest, null), nxt, false)) changed = true;
       }
     }
     return changed;
+  }
+
+  function handleRecurringToggleDone(state, task, nowIso) {
+    const now = nowIso || utcNowIso();
+    const wasDone = Boolean(task.done_at);
+    task.done_at = wasDone ? null : now;
+    task.updated_at = now;
+    const skey = getSeriesKey(task);
+    if (!skey) return;
+    if (!wasDone) {
+      ensureRecurringSeries(state);
+      return;
+    }
+    const prefix = `recurring-${skey}-`;
+    const taskDl = task.deadline || "";
+    for (const other of state.tasks || []) {
+      if (other === task || getSeriesKey(other) !== skey) continue;
+      if (other.deleted_at || other.done_at) continue;
+      const otherId = String(other.id || "");
+      const otherDl = other.deadline || "";
+      if (otherId.startsWith(prefix) && (!taskDl || otherDl > taskDl)) {
+        other.deleted_at = now;
+        other.updated_at = now;
+        other.superseded = true;
+      }
+    }
   }
 
   function partitionTasks(tasks, todayStr, tzName) {
@@ -800,15 +907,17 @@
       done_at: null,
       deleted_at: null,
       issue_number: null,
-      issue_url: null
+      issue_url: null,
+      issue_state: null
     };
   }
 
-  function makeWishItem(text) {
+  function makeWishItem(text, flags) {
     const now = utcNowIso();
     return {
       id: uuid(),
       text: String(text || "").trim(),
+      flags: normalizeWishFlags(flags || []),
       created_at: now,
       updated_at: now,
       deleted_at: null
@@ -871,6 +980,7 @@
     DEFAULT_REMIND_HOURS,
     DEFAULT_RECURRING_SERIES,
     VALID_RECURRENCE_KINDS,
+    WISH_FLAGS,
     utcNowIso,
     todayDateStr,
     isoToLocalDateStr,
@@ -879,10 +989,14 @@
     normalizeRemindHours,
     normalizeDeadline,
     normalizeRecurrence,
+    normalizeWishFlags,
+    extractWishFlagsFromText,
+    matchesWishFilter,
     formatRecurrenceLabel,
     getSeriesKey,
     nextRecurrenceDate,
     ensureRecurringSeries,
+    handleRecurringToggleDone,
     parseDeadlineToken,
     extractDeadlineAndRemind,
     formatDeadlineBadge,

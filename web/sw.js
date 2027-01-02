@@ -1,4 +1,4 @@
-const CACHE_NAME = "task-organizer-v3.3.1";
+const CACHE_NAME = "task-organizer-v3.4.0";
 const SHELL_ASSETS = [
   "./",
   "./index.html",

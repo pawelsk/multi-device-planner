@@ -444,12 +444,78 @@ html, body {
   background: rgba(255, 255, 255, 0.04);
 }
 
+.wish-filter-bar {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  margin: 0 0 8px;
+  flex-shrink: 0;
+}
+
+.chip.chip-sm {
+  height: 24px;
+  padding: 0 8px;
+  font-size: 11px;
+  min-width: 28px;
+  justify-content: center;
+}
+
+.chip-hint {
+  font-size: 11px;
+  color: var(--text-muted);
+  margin-right: 2px;
+  flex-shrink: 0;
+}
+
+.chip.active-all {
+  color: var(--wish-accent);
+  border-color: rgba(227, 179, 65, 0.7);
+  background: rgba(227, 179, 65, 0.14);
+}
+
+.wish-mode-btn.and-mode {
+  color: var(--text-primary);
+  border-color: var(--wish-accent);
+  background: rgba(227, 179, 65, 0.22);
+}
+
+.wish-flag-btn[data-flag="P"].active {
+  color: #58a6ff;
+  border-color: #58a6ff;
+  background: rgba(88, 166, 255, 0.18);
+}
+
+.wish-flag-btn[data-flag="M"].active {
+  color: #f472b6;
+  border-color: #f472b6;
+  background: rgba(244, 114, 182, 0.18);
+}
+
+.wish-flag-btn[data-flag="S"].active {
+  color: #3fb950;
+  border-color: #3fb950;
+  background: rgba(63, 185, 80, 0.18);
+}
+
+.wish-flag-btn[data-flag="G"].active {
+  color: #e3b341;
+  border-color: #e3b341;
+  background: rgba(227, 179, 65, 0.18);
+}
+
 .wish-card {
   background: var(--bg-surface);
   border: 1px solid var(--border-subtle);
   border-left: 3px solid rgba(227, 179, 65, 0.65);
   border-radius: var(--radius-md);
-  padding: 10px 11px;
+  padding: 9px 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.wish-card-top {
   display: flex;
   align-items: center;
   gap: 8px;
@@ -463,6 +529,58 @@ html, body {
   word-break: break-word;
   cursor: pointer;
   padding: 2px 0;
+}
+
+.wish-flags-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.wish-pill {
+  height: 22px;
+  min-width: 26px;
+  padding: 0 6px;
+  border-radius: 5px;
+  border: 1px solid var(--border-subtle);
+  background: transparent;
+  color: var(--text-dim);
+  font-size: 10.5px;
+  font-weight: 700;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.wish-pill[data-flag="P"].active {
+  color: #58a6ff;
+  border-color: #58a6ff;
+  background: rgba(88, 166, 255, 0.18);
+}
+
+.wish-pill[data-flag="M"].active {
+  color: #f472b6;
+  border-color: #f472b6;
+  background: rgba(244, 114, 182, 0.18);
+}
+
+.wish-pill[data-flag="S"].active {
+  color: #3fb950;
+  border-color: #3fb950;
+  background: rgba(63, 185, 80, 0.18);
+}
+
+.wish-pill[data-flag="G"].active {
+  color: #e3b341;
+  border-color: #e3b341;
+  background: rgba(227, 179, 65, 0.18);
+}
+
+.wish-edit-flags {
+  display: flex;
+  align-items: center;
+  gap: 6px;
 }
 
 .dev-actions {
@@ -487,6 +605,12 @@ html, body {
   color: var(--epam-text);
   border-color: rgba(88, 166, 255, 0.35);
   background: rgba(88, 166, 255, 0.08);
+}
+
+.dev-chip.issue-link.closed {
+  color: #7cc593;
+  border-color: rgba(70, 109, 83, 0.6);
+  background: rgba(70, 109, 83, 0.18);
 }
 
 .dev-chip.danger {

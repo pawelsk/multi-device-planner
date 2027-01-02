@@ -54,6 +54,10 @@ class TestParser(unittest.TestCase):
         self.assertEqual(parse_command("wish", self.today).action, "wish")
         self.assertEqual(parse_command("marzenia", self.today).action, "wish")
         self.assertEqual(parse_command("+w wyjazd w góry", self.today).args, {"text": "Wyjazd w góry"})
+        self.assertEqual(
+            parse_command("+w wyjazd w góry #pm", self.today).args,
+            {"text": "Wyjazd w góry", "flags": ["P", "M"]},
+        )
         self.assertEqual(parse_command("ustawienia", self.today).action, "settings")
 
     def test_commutative_index_first_commands(self):

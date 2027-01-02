@@ -2,7 +2,7 @@
   "use strict";
 
   const Core = globalThis.PlannerCore;
-  const APP_VERSION = "3.3.1";
+  const APP_VERSION = "3.4.0";
   const CFG_KEY = "task_organizer_cfg_v3";
   const STATE_KEY = "task_organizer_state_v3";
   const DEFAULT_REPO = "pawelsk/multi-device-planner";
@@ -15,8 +15,12 @@
   let draftList = "EPAM";
   let draftDeadline = null;
   let draftRemind = false;
+  let draftWishFlags = new Set();
+  let wishFilterFlags = new Set();
+  let wishFilterMode = "or"; // or | and
   let editingTaskId = null;
   let editingNoteTarget = null; // { kind: "dev" | "wish", id: string }
+  let editWishFlags = new Set();
   let pendingIssueNoteIds = new Set();
   let syncInFlight = false;
   let mutationQueued = false;
@@ -80,8 +84,8 @@
         { ...Core.makeDevNote("Sprawdzić działanie widgetu na ekranie głównym HyperOS") }
       ],
       wish_items: [
-        { ...Core.makeWishItem("Weekendowy wyjazd w Bieszczady") },
-        { ...Core.makeWishItem("Nowy ekspres przelewowy do kawy") }
+        { ...Core.makeWishItem("Weekendowy wyjazd w Bieszczady", ["P", "M"]) },
+        { ...Core.makeWishItem("Nowy ekspres przelewowy do kawy", ["P"]) }
       ]
     };
   }
@@ -167,11 +171,15 @@
     renderDevList(notes);
 
     // WISH
-    const wishes = state.wish_items
+    const allWishes = state.wish_items
       .filter((w) => !w.deleted_at)
       .sort((a, b) => (b.created_at || "").localeCompare(a.created_at || ""));
-    $("wishCount").textContent = String(wishes.length);
-    renderWishList(wishes);
+    const filteredWishes = allWishes.filter((w) => Core.matchesWishFilter(w, wishFilterFlags, wishFilterMode));
+    $("wishCount").textContent = wishFilterFlags.size
+      ? `${filteredWishes.length}/${allWishes.length}`
+      : String(allWishes.length);
+    renderWishFilterBar();
+    renderWishList(filteredWishes, allWishes.length > 0 && wishFilterFlags.size > 0);
 
     // History
     const filter = ($("historySearch").value || "").trim().toLowerCase();
@@ -190,10 +198,11 @@
     const showComposer = currentView === "list" || currentView === "dev" || currentView === "wish";
     $("composerForm").classList.toggle("hidden", !showComposer);
     $("taskChips").classList.toggle("hidden", currentView !== "list");
+    $("wishChips").classList.toggle("hidden", currentView !== "wish");
     if (currentView === "dev") {
       $("composerInput").placeholder = "Dodaj notatkę / pomysł na rozwój apki...";
     } else if (currentView === "wish") {
-      $("composerInput").placeholder = "Dodaj marzenie do listy WISH...";
+      $("composerInput").placeholder = "Dodaj marzenie (lub #P #M #PM)...";
     } else {
       $("composerInput").placeholder = "Dodaj zadanie lub +e / +p / +d / +w / @jutro !";
     }
@@ -203,6 +212,24 @@
     sendBtn.classList.toggle("priv-mode", currentView === "list" && draftList === "PRIV");
 
     updateChipsUi();
+  }
+
+  function renderWishFilterBar() {
+    const bar = $("wishFilterBar");
+    if (!bar) return;
+    const allBtn = bar.querySelector('[data-wish-filter="ALL"]');
+    if (allBtn) allBtn.classList.toggle("active-all", wishFilterFlags.size === 0);
+    bar.querySelectorAll("[data-wish-filter]").forEach((btn) => {
+      const f = btn.dataset.wishFilter;
+      if (f === "ALL") return;
+      btn.classList.toggle("active", wishFilterFlags.has(f));
+    });
+    const modeBtn = $("wishFilterModeBtn");
+    if (modeBtn) {
+      modeBtn.classList.toggle("hidden", wishFilterFlags.size < 2);
+      modeBtn.textContent = wishFilterMode === "and" ? "I" : "LUB";
+      modeBtn.classList.toggle("and-mode", wishFilterMode === "and");
+    }
   }
 
   function renderTaskPanel(container, items, listName, startIdx, today) {
@@ -262,7 +289,8 @@
       const isDone = Boolean(note.done_at);
       let issueBtn;
       if (note.issue_number) {
-        issueBtn = `<a class="dev-chip issue-link" href="${escapeHtml(note.issue_url || "#")}" target="_blank" rel="noopener">Issue #${note.issue_number}</a>`;
+        const isClosed = note.issue_state === "closed";
+        issueBtn = `<a class="dev-chip issue-link${isClosed ? " closed" : ""}" href="${escapeHtml(note.issue_url || "#")}" target="_blank" rel="noopener">Issue #${note.issue_number}${isClosed ? " ✓" : ""}</a>`;
       } else if (pendingIssueNoteIds.has(note.id)) {
         issueBtn = `<button type="button" class="dev-chip" disabled>Wysyłam...</button>`;
       } else {
@@ -281,17 +309,29 @@
     }).join("");
   }
 
-  function renderWishList(wishes) {
+  function renderWishList(wishes, filteredEmpty) {
     const container = $("wishList");
     if (!wishes.length) {
-      container.innerHTML = '<div class="empty-state">Pusta lista marzeń. Dodaj pierwsze na dole ekranu.</div>';
+      container.innerHTML = filteredEmpty
+        ? '<div class="empty-state">Brak marzeń pasujących do wybranego filtra.</div>'
+        : '<div class="empty-state">Pusta lista marzeń. Dodaj pierwsze na dole ekranu.</div>';
       return;
     }
-    container.innerHTML = wishes.map((item) => `
-      <article class="wish-card" data-id="${escapeHtml(item.id)}">
-        <div class="wish-text" data-action="wish-edit" title="Dotknij, aby edytować">${escapeHtml(item.text)}</div>
-        <button type="button" class="dev-chip danger" data-action="wish-delete">Usuń</button>
-      </article>`).join("");
+    container.innerHTML = wishes.map((item) => {
+      const activeSet = new Set(Core.normalizeWishFlags(item.flags));
+      const pills = Core.WISH_FLAGS.map((f) => {
+        const act = activeSet.has(f) ? " active" : "";
+        return `<button type="button" class="wish-pill${act}" data-action="wish-toggle-flag" data-flag="${f}" aria-pressed="${activeSet.has(f)}">${f}</button>`;
+      }).join("");
+      return `
+        <article class="wish-card" data-id="${escapeHtml(item.id)}">
+          <div class="wish-card-top">
+            <div class="wish-text" data-action="wish-edit" title="Dotknij, aby edytować">${escapeHtml(item.text)}</div>
+            <button type="button" class="dev-chip danger" data-action="wish-delete">Usuń</button>
+          </div>
+          <div class="wish-flags-row">${pills}</div>
+        </article>`;
+    }).join("");
   }
 
   function renderHistoryList(items) {
@@ -330,6 +370,10 @@
     $("chipDateLabel").textContent = customLabel;
     $("chipDateLabel").parentElement.classList.toggle("active-date", customLabel !== "Termin");
     $("chipBell").classList.toggle("active", draftRemind);
+
+    document.querySelectorAll("[data-draft-flag]").forEach((btn) => {
+      btn.classList.toggle("active", draftWishFlags.has(btn.dataset.draftFlag));
+    });
   }
 
   // GitHub API helpers
@@ -447,6 +491,7 @@
       });
       note.issue_number = created.number;
       note.issue_url = created.html_url;
+      note.issue_state = "open";
       note.updated_at = Core.utcNowIso();
       showToast(`Utworzono Issue #${created.number}`);
       commitChange();
@@ -458,8 +503,33 @@
     }
   }
 
+  async function setIssueState(note, targetState) {
+    if (!config.token || !note.issue_number) return;
+    const repo = (config.repo || DEFAULT_REPO).trim();
+    const parts = repo.split("/");
+    if (parts.length !== 2) return;
+    const payload = { state: targetState };
+    if (targetState === "closed") payload.state_reason = "completed";
+    try {
+      await ghFetch(`https://api.github.com/repos/${encodeURIComponent(parts[0])}/${encodeURIComponent(parts[1])}/issues/${encodeURIComponent(note.issue_number)}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json; charset=utf-8" },
+        body: JSON.stringify(payload)
+      });
+      const liveNote = state.dev_notes.find((n) => n.id === note.id);
+      if (liveNote) {
+        liveNote.issue_state = targetState;
+        liveNote.updated_at = Core.utcNowIso();
+      }
+      if (targetState === "closed") showToast(`Zamknięto Issue #${note.issue_number}`);
+      commitChange();
+    } catch (_err) {
+      // Periodic notify.yml reconciliation will retry closing if offline or transiently blocked.
+    }
+  }
+
   // Recurrence controls in task edit sheet
-  function updateRecControls() {
+  function updateRecControls(isInit) {
     const mode = $("editRecKind").value;
     const showParam = mode === "monthly_day" || mode === "every_n_weeks" || mode === "every_n_days";
     $("editRecParamWrap").classList.toggle("hidden", !showParam);
@@ -467,15 +537,15 @@
     if (mode === "monthly_day") {
       $("editRecParamLabel").textContent = "Dzień (1–31)";
       paramEl.max = "31";
-      if (!paramEl.value || Number(paramEl.value) > 31) paramEl.value = "14";
+      if (!isInit && (!paramEl.value || Number(paramEl.value) > 31)) paramEl.value = "14";
     } else if (mode === "every_n_weeks") {
       $("editRecParamLabel").textContent = "Co ile tygodni";
       paramEl.max = "52";
-      if (!paramEl.value || Number(paramEl.value) < 1) paramEl.value = "2";
+      if (!isInit) paramEl.value = "2";
     } else if (mode === "every_n_days") {
       $("editRecParamLabel").textContent = "Co ile dni";
       paramEl.max = "365";
-      if (!paramEl.value || Number(paramEl.value) < 1) paramEl.value = "7";
+      if (!isInit) paramEl.value = "3";
     }
   }
 
@@ -537,13 +607,19 @@
       $("editRecKind").value = "every_n_days";
       $("editRecParam").value = String(rec.interval);
     }
-    updateRecControls();
+    updateRecControls(true);
     $("editOverlay").classList.remove("hidden");
   }
 
   function closeEditSheet() {
     editingTaskId = null;
     $("editOverlay").classList.add("hidden");
+  }
+
+  function updateEditWishFlagsUi() {
+    document.querySelectorAll("[data-edit-flag]").forEach((btn) => {
+      btn.classList.toggle("active", editWishFlags.has(btn.dataset.editFlag));
+    });
   }
 
   // Edit bottom sheet (DEV note / WISH item)
@@ -554,6 +630,12 @@
     editingNoteTarget = { kind, id };
     $("noteEditTitle").textContent = kind === "wish" ? "Edytuj marzenie (WISH)" : "Edytuj notatkę DEV";
     $("noteEditText").value = item.text;
+    const flagsWrap = $("noteEditFlagsWrap");
+    if (flagsWrap) {
+      flagsWrap.classList.toggle("hidden", kind !== "wish");
+    }
+    editWishFlags = new Set(kind === "wish" ? Core.normalizeWishFlags(item.flags) : []);
+    updateEditWishFlagsUi();
     $("noteEditOverlay").classList.remove("hidden");
     setTimeout(() => $("noteEditText").focus(), 40);
   }
@@ -584,7 +666,54 @@
     });
     $("btnSettings").addEventListener("click", openSettings);
     $("btnDemoConnect").addEventListener("click", openSettings);
-    $("editRecKind").addEventListener("change", updateRecControls);
+    $("editRecKind").addEventListener("change", () => updateRecControls(false));
+
+    const wishFilterBar = $("wishFilterBar");
+    if (wishFilterBar) {
+      wishFilterBar.addEventListener("click", (e) => {
+        const modeBtn = e.target.closest("#wishFilterModeBtn");
+        if (modeBtn) {
+          wishFilterMode = wishFilterMode === "or" ? "and" : "or";
+          render();
+          return;
+        }
+        const btn = e.target.closest("[data-wish-filter]");
+        if (!btn) return;
+        const val = btn.dataset.wishFilter;
+        if (val === "ALL") {
+          wishFilterFlags.clear();
+        } else if (wishFilterFlags.has(val)) {
+          wishFilterFlags.delete(val);
+        } else {
+          wishFilterFlags.add(val);
+        }
+        render();
+      });
+    }
+
+    const wishChips = $("wishChips");
+    if (wishChips) {
+      wishChips.addEventListener("click", (e) => {
+        const btn = e.target.closest("[data-draft-flag]");
+        if (!btn) return;
+        const f = btn.dataset.draftFlag;
+        if (draftWishFlags.has(f)) draftWishFlags.delete(f);
+        else draftWishFlags.add(f);
+        updateChipsUi();
+      });
+    }
+
+    const noteEditFlags = $("noteEditFlags");
+    if (noteEditFlags) {
+      noteEditFlags.addEventListener("click", (e) => {
+        const btn = e.target.closest("[data-edit-flag]");
+        if (!btn) return;
+        const f = btn.dataset.editFlag;
+        if (editWishFlags.has(f)) editWishFlags.delete(f);
+        else editWishFlags.add(f);
+        updateEditWishFlagsUi();
+      });
+    }
 
     document.querySelectorAll(".nav-btn").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -631,8 +760,10 @@
       }
       if (currentView === "wish") {
         const cleaned = raw.trim().replace(/^(?:\+w|wish\+|\+|dodaj)\s+/i, "");
-        if (cleaned) {
-          state.wish_items.push(Core.makeWishItem(Core.capitalizeFirst(cleaned)));
+        const exW = Core.extractWishFlagsFromText(cleaned);
+        const mergedFlags = Core.normalizeWishFlags(exW.flags.concat(Array.from(draftWishFlags)));
+        if (exW.text) {
+          state.wish_items.push(Core.makeWishItem(Core.capitalizeFirst(exW.text), mergedFlags));
         }
         $("composerInput").value = "";
         commitChange();
@@ -662,7 +793,7 @@
         return;
       }
       if (parsed.action === "add_wish") {
-        state.wish_items.push(Core.makeWishItem(parsed.args.text));
+        state.wish_items.push(Core.makeWishItem(parsed.args.text, parsed.args.flags));
         currentView = "wish";
         commitChange();
         return;
@@ -687,17 +818,18 @@
       }
       const now = Core.utcNowIso();
       if (parsed.action === "done") {
-        target.done_at = target.done_at ? null : now;
-        if (target.done_at) Core.ensureRecurringSeries(state);
+        Core.handleRecurringToggleDone(state, target, now);
       } else if (parsed.action === "toggle_remind") {
         target.remind = !target.remind;
         showToast(target.remind ? "Push włączony" : "Push wyłączony");
+        target.updated_at = now;
       } else if (parsed.action === "deadline") {
         target.deadline = parsed.args.deadline;
+        target.updated_at = now;
       } else if (parsed.action === "delete") {
         target.deleted_at = now;
+        target.updated_at = now;
       }
-      target.updated_at = now;
       commitChange();
     });
 
@@ -711,10 +843,7 @@
       if (!task) return;
       const act = btn.dataset.action;
       if (act === "toggle-done") {
-        const now = Core.utcNowIso();
-        task.done_at = task.done_at ? null : now;
-        task.updated_at = now;
-        if (task.done_at) Core.ensureRecurringSeries(state);
+        Core.handleRecurringToggleDone(state, task, Core.utcNowIso());
         commitChange();
       } else if (act === "toggle-remind") {
         task.remind = !task.remind;
@@ -728,7 +857,7 @@
     $("epamList").addEventListener("click", handleTaskClick);
     $("privList").addEventListener("click", handleTaskClick);
 
-    // DEV list actions (click text to edit — Issue #6)
+    // DEV list actions (click text to edit — Issue #6; auto-close GitHub Issue on done — Issue #16)
     $("devList").addEventListener("click", (e) => {
       const btn = e.target.closest("[data-action]");
       if (!btn) return;
@@ -744,6 +873,9 @@
         note.done_at = note.done_at ? null : now;
         note.updated_at = now;
         commitChange();
+        if (note.issue_number && config.token) {
+          setIssueState(note, note.done_at ? "closed" : "open");
+        }
       } else if (act === "dev-delete") {
         const now = Core.utcNowIso();
         note.deleted_at = now;
@@ -754,7 +886,7 @@
       }
     });
 
-    // WISH list actions (Issue #5)
+    // WISH list actions (Issue #5 & #17)
     $("wishList").addEventListener("click", (e) => {
       const btn = e.target.closest("[data-action]");
       if (!btn) return;
@@ -765,6 +897,14 @@
       const act = btn.dataset.action;
       if (act === "wish-edit") {
         openNoteEditSheet("wish", item.id);
+      } else if (act === "wish-toggle-flag") {
+        const f = btn.dataset.flag;
+        const cur = new Set(Core.normalizeWishFlags(item.flags));
+        if (cur.has(f)) cur.delete(f);
+        else cur.add(f);
+        item.flags = Core.normalizeWishFlags(Array.from(cur));
+        item.updated_at = Core.utcNowIso();
+        commitChange();
       } else if (act === "wish-delete") {
         const now = Core.utcNowIso();
         item.deleted_at = now;
@@ -863,6 +1003,9 @@
       const txt = Core.capitalizeFirst($("noteEditText").value);
       if (!txt) { showToast("Treść nie może być pusta"); return; }
       item.text = txt;
+      if (editingNoteTarget.kind === "wish") {
+        item.flags = Core.normalizeWishFlags(Array.from(editWishFlags));
+      }
       item.updated_at = Core.utcNowIso();
       closeNoteEditSheet();
       commitChange();

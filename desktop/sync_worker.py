@@ -9,7 +9,7 @@ from typing import Any
 from PySide6.QtCore import QThread, Signal
 
 from .models import merge_states
-from .sync import AppConfig, GistClient, GitHubIssuesClient, ReleaseUpdater
+from .sync import AppConfig, GistClient, GitHubIssuesClient, ReleaseUpdater, reconcile_done_dev_issues
 from .version import __version__
 
 
@@ -21,6 +21,7 @@ class GistSyncWorker(QThread):
     sync_error = Signal(str)
     issue_created = Signal(str, int, str)
     issue_error = Signal(str, str)
+    issue_state_updated = Signal(str, str)
     update_available = Signal(dict)
     update_checked_none = Signal()
 
@@ -29,9 +30,12 @@ class GistSyncWorker(QThread):
         self._config = copy.deepcopy(config)
         self._lock = threading.Condition()
         self._running = True
+        self._flush_on_stop = False
         self._pending_fetch_seq: int | None = None
         self._pending_save: tuple[dict[str, Any], int] | None = None
         self._pending_issues: list[tuple[str, str, str]] = []
+        self._pending_issue_states: dict[str, tuple[int, str]] = {}
+        self._pending_reconcile: dict[str, Any] | None = None
         self._pending_update_check = False
         self._manual_update_check = False
 
@@ -59,14 +63,25 @@ class GistSyncWorker(QThread):
             self._pending_issues.append((note_id, title, body))
             self._lock.notify()
 
+    def request_set_issue_state(self, note_id: str, issue_number: int, target_state: str) -> None:
+        with self._lock:
+            self._pending_issue_states[note_id] = (int(issue_number), target_state)
+            self._lock.notify()
+
+    def request_reconcile_issues(self, state: dict[str, Any]) -> None:
+        with self._lock:
+            self._pending_reconcile = copy.deepcopy(state)
+            self._lock.notify()
+
     def request_update_check(self, manual: bool = False) -> None:
         with self._lock:
             self._pending_update_check = True
             self._manual_update_check = manual or self._manual_update_check
             self._lock.notify()
 
-    def stop(self) -> None:
+    def stop(self, flush_save: bool = False) -> None:
         with self._lock:
+            self._flush_on_stop = flush_save
             self._running = False
             self._lock.notify_all()
 
@@ -78,22 +93,30 @@ class GistSyncWorker(QThread):
                     and self._pending_save is None
                     and self._pending_fetch_seq is None
                     and not self._pending_issues
+                    and not self._pending_issue_states
+                    and self._pending_reconcile is None
                     and not self._pending_update_check
                 ):
                     self._lock.wait()
                 if not self._running:
-                    return
+                    if not (self._flush_on_stop and self._pending_save is not None):
+                        return
                 cfg = copy.deepcopy(self._config)
                 save_job = self._pending_save
                 self._pending_save = None
-                fetch_seq = self._pending_fetch_seq if save_job is None else None
+                fetch_seq = self._pending_fetch_seq if (self._running and save_job is None) else None
                 self._pending_fetch_seq = None
-                issue_jobs = list(self._pending_issues)
+                issue_jobs = list(self._pending_issues) if self._running else []
                 self._pending_issues.clear()
-                do_update = self._pending_update_check
-                manual_update = self._manual_update_check
+                state_jobs = list(self._pending_issue_states.items()) if self._running else []
+                self._pending_issue_states.clear()
+                reconcile_state = self._pending_reconcile if self._running else None
+                self._pending_reconcile = None
+                do_update = self._pending_update_check if self._running else False
+                manual_update = self._manual_update_check if self._running else False
                 self._pending_update_check = False
                 self._manual_update_check = False
+                should_exit_after = not self._running
 
             if save_job is not None:
                 local_state, seq = save_job
@@ -109,7 +132,10 @@ class GistSyncWorker(QThread):
                     except Exception as exc:
                         self.sync_error.emit(str(exc))
 
-            elif fetch_seq is not None:
+            if should_exit_after:
+                return
+
+            if save_job is None and fetch_seq is not None:
                 if not cfg.is_configured:
                     self.sync_error.emit("Skonfiguruj Gist w Ustawieniach")
                 else:
@@ -135,6 +161,25 @@ class GistSyncWorker(QThread):
                     )
                 except Exception as exc:
                     self.issue_error.emit(note_id, str(exc))
+
+            for note_id, (issue_num, target_state) in state_jobs:
+                if not cfg.github_token:
+                    continue
+                try:
+                    issues_client = GitHubIssuesClient(cfg.github_token, cfg.github_repo)
+                    issues_client.set_issue_state(issue_num, target_state)
+                    self.issue_state_updated.emit(note_id, target_state)
+                except Exception as exc:
+                    self.issue_error.emit(note_id, str(exc))
+
+            if reconcile_state is not None and cfg.github_token:
+                try:
+                    issues_client = GitHubIssuesClient(cfg.github_token, cfg.github_repo)
+                    updated_pairs, _ = reconcile_done_dev_issues(reconcile_state, issues_client)
+                    for note_id, new_state in updated_pairs:
+                        self.issue_state_updated.emit(note_id, new_state)
+                except Exception:
+                    pass
 
             if do_update:
                 try:
