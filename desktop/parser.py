@@ -7,7 +7,14 @@ from dataclasses import dataclass
 from datetime import date, timedelta
 from typing import Any
 
-from .models import get_series_key, iso_to_local_date, parse_iso_datetime, today_in_tz, utc_now_iso
+from .models import (
+    extract_wish_flags_from_text,
+    get_series_key,
+    iso_to_local_date,
+    parse_iso_datetime,
+    today_in_tz,
+    utc_now_iso,
+)
 
 _WEEKDAYS: dict[str, int] = {
     "pn": 0,
@@ -219,10 +226,14 @@ def parse_command(raw: str, today: date | None = None) -> ParsedCommand:
 
     # Adding WISH item from command bar anywhere
     if cmd in ("+w", "wish+"):
-        body = capitalize_first(rest)
+        body_raw, flags = extract_wish_flags_from_text(rest)
+        body = capitalize_first(body_raw)
         if not body:
             return ParsedCommand("error", {"message": "Podaj treść marzenia po +w"})
-        return ParsedCommand("add_wish", {"text": body})
+        args: dict[str, Any] = {"text": body}
+        if flags:
+            args["flags"] = flags
+        return ParsedCommand("add_wish", args)
 
     # Toggle done
     if cmd in ("ok", "done", "zrobione"):

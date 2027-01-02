@@ -185,6 +185,99 @@ class TestSyncAndMerge(unittest.TestCase):
             ["09:05", "18:05"],
         )
 
+    def test_issue_close_reconcile_and_merge(self):
+        from desktop.sync import reconcile_done_dev_issues
+
+        ic = GitHubIssuesClient("tok", "pawelsk/multi-device-planner")
+        with patch("desktop.sync._http_json") as mock_json:
+            mock_json.return_value = (200, {"number": 12, "state": "closed"})
+            res = ic.set_issue_state(12, "closed")
+            self.assertEqual(res["state"], "closed")
+            method, url = mock_json.call_args[0][0], mock_json.call_args[0][1]
+            self.assertEqual(method, "PATCH")
+            self.assertTrue(url.endswith("/issues/12"))
+            self.assertEqual(mock_json.call_args[1]["body"], {"state": "closed", "state_reason": "completed"})
+
+        with patch("desktop.sync._http_json") as mock_json:
+            mock_json.return_value = (
+                200,
+                [
+                    {"number": 10},
+                    {"number": 11, "pull_request": {"url": "https://example.invalid"}},
+                    {"number": 12},
+                ],
+            )
+            self.assertEqual(ic.list_open_issue_numbers(), {10, 12})
+
+        state = {
+            "dev_notes": [
+                {"id": "d1", "text": "Done open", "done_at": "2027-01-02T09:00:00Z", "issue_number": 10, "issue_state": None},
+                {"id": "d2", "text": "Done already closed", "done_at": "2027-01-02T09:00:00Z", "issue_number": 9, "issue_state": None},
+                {"id": "d3", "text": "Still open", "done_at": None, "issue_number": 12, "issue_state": "open"},
+                {"id": "d4", "text": "Deleted", "done_at": "2027-01-02T09:00:00Z", "deleted_at": "2027-01-02T09:10:00Z", "issue_number": 13},
+            ]
+        }
+        with patch.object(ic, "list_open_issue_numbers", return_value={10, 12}), patch.object(
+            ic, "set_issue_state", return_value={"number": 10, "state": "closed"}
+        ) as mock_set:
+            updated, errors = reconcile_done_dev_issues(state, ic)
+            self.assertEqual(errors, [])
+            self.assertEqual(set(updated), {("d1", "closed"), ("d2", "closed")})
+            mock_set.assert_called_once_with(10, "closed")
+            by_id = {n["id"]: n for n in state["dev_notes"]}
+            self.assertEqual(by_id["d1"]["issue_state"], "closed")
+            self.assertEqual(by_id["d2"]["issue_state"], "closed")
+            self.assertEqual(by_id["d3"]["issue_state"], "open")
+
+        # merge_states preserves issue_state when completion status matches, not when reopened.
+        now = datetime(2027, 1, 2, 12, 0, tzinfo=timezone.utc)
+        merged_done = merge_states(
+            {"dev_notes": [{"id": "x", "text": "Edited", "done_at": "2027-01-02T09:00:00Z", "updated_at": "2027-01-02T11:00:00Z", "issue_number": 5, "issue_state": None}]},
+            {"dev_notes": [{"id": "x", "text": "Old", "done_at": "2027-01-02T09:00:00Z", "updated_at": "2027-01-02T10:00:00Z", "issue_number": 5, "issue_state": "closed"}]},
+            now_utc=now,
+        )
+        self.assertEqual(merged_done["dev_notes"][0]["issue_state"], "closed")
+
+        merged_reopened = merge_states(
+            {"dev_notes": [{"id": "x", "text": "Reopened", "done_at": None, "updated_at": "2027-01-02T11:00:00Z", "issue_number": 5, "issue_state": None}]},
+            {"dev_notes": [{"id": "x", "text": "Closed", "done_at": "2027-01-02T09:00:00Z", "updated_at": "2027-01-02T10:00:00Z", "issue_number": 5, "issue_state": "closed"}]},
+            now_utc=now,
+        )
+        self.assertIsNone(merged_reopened["dev_notes"][0]["issue_state"])
+
+    def test_wish_flags_and_filtering(self):
+        from desktop.models import (
+            extract_wish_flags_from_text,
+            make_wish_item,
+            matches_wish_filter,
+            normalize_wish_flags,
+        )
+
+        self.assertEqual(normalize_wish_flags(["g", "P", "x", "p"]), ["P", "G"])
+        text, flags = extract_wish_flags_from_text("Wyjazd w góry #ms, #P")
+        self.assertEqual(text, "Wyjazd w góry #ms,")
+        self.assertEqual(flags, ["P"])
+        text2, flags2 = extract_wish_flags_from_text("Wyjazd w góry #p,s #PR")
+        self.assertEqual(text2, "Wyjazd w góry #PR")
+        self.assertEqual(flags2, ["P", "S"])
+
+        w_pm = make_wish_item("Wspólne", ["P", "M"])
+        w_p = make_wish_item("Piotra", ["P"])
+        w_none = make_wish_item("Ogólne")
+
+        self.assertTrue(matches_wish_filter(w_none, []))
+        self.assertTrue(matches_wish_filter(w_pm, ["P", "M"], mode="or"))
+        self.assertTrue(matches_wish_filter(w_p, ["P", "M"], mode="or"))
+        self.assertFalse(matches_wish_filter(w_none, ["P", "M"], mode="or"))
+        self.assertTrue(matches_wish_filter(w_pm, ["P", "M"], mode="and"))
+        self.assertFalse(matches_wish_filter(w_p, ["P", "M"], mode="and"))
+
+        now = datetime(2027, 1, 2, 12, 0, tzinfo=timezone.utc)
+        w_old = dict(w_p, id="wf1", updated_at="2027-01-02T09:00:00Z")
+        w_new = dict(w_p, id="wf1", flags=["P", "G"], updated_at="2027-01-02T10:00:00Z")
+        merged = merge_states({"wish_items": [w_old]}, {"wish_items": [w_new]}, now_utc=now)
+        self.assertEqual(merged["wish_items"][0]["flags"], ["P", "G"])
+
 
 if __name__ == "__main__":
     unittest.main()

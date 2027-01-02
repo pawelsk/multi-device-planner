@@ -26,7 +26,7 @@ from desktop.models import (  # noqa: E402
     normalize_remind_hours,
     utc_now_iso,
 )
-from desktop.sync import GistClient  # noqa: E402
+from desktop.sync import DEFAULT_REPO, GistClient, GitHubIssuesClient, reconcile_done_dev_issues  # noqa: E402
 
 WINDOW_MINUTES = 120
 
@@ -188,12 +188,27 @@ def run_once(
     pwa_url: str = "",
     force_send: bool = False,
     now_utc: datetime | None = None,
+    github_token: str = "",
+    github_repo: str = "",
 ) -> dict[str, Any]:
-    """Execute one notifier check cycle and return summary dict."""
+    """Execute one notifier check cycle (plus periodic DEV issue closing) and return summary dict."""
     now_dt = now_utc or datetime.now(timezone.utc)
     client = GistClient(gist_token, gist_id)
     state = client.fetch_state()
     seeded_or_advanced = ensure_recurring_series(state)
+
+    issues_closed = 0
+    issues_updated = False
+    issue_errors: list[str] = []
+    if github_token and github_repo:
+        try:
+            ic = GitHubIssuesClient(github_token, github_repo)
+            updated_pairs, issue_errors = reconcile_done_dev_issues(state, ic)
+            issues_closed = len(updated_pairs)
+            issues_updated = bool(updated_pairs)
+        except Exception as exc:
+            issue_errors = [str(exc)]
+
     settings = state.get("settings") or {}
     tz_name = str(settings.get("timezone") or DEFAULT_TIMEZONE)
     remind_hours = settings.get("remind_hours") or list(DEFAULT_REMIND_HOURS)
@@ -202,18 +217,28 @@ def run_once(
 
     due = find_due_slot(now_dt, tz_name, remind_hours, last_sent)
     if due is None and not force_send:
-        if seeded_or_advanced:
+        if seeded_or_advanced or issues_updated:
             fresh_remote = client.fetch_state()
             client.push_state(merge_states(state, fresh_remote, now_utc=now_dt))
-        return {"sent": False, "reason": "outside_window_or_already_sent", "seeded": seeded_or_advanced}
+        res: dict[str, Any] = {"sent": False, "reason": "outside_window_or_already_sent", "seeded": seeded_or_advanced}
+        if issues_closed:
+            res["issues_closed"] = issues_closed
+        if issue_errors:
+            res["issue_errors"] = issue_errors
+        return res
 
     slot_key, hhmm = due if due is not None else (f"{today_str}@test", now_dt.astimezone(get_zoneinfo(tz_name)).strftime("%H:%M"))
     tasks = select_reminder_tasks(state, today_str)
     if not tasks and not force_send:
-        if seeded_or_advanced:
+        if seeded_or_advanced or issues_updated:
             fresh_remote = client.fetch_state()
             client.push_state(merge_states(state, fresh_remote, now_utc=now_dt))
-        return {"sent": False, "reason": "no_flagged_tasks", "slot": slot_key, "seeded": seeded_or_advanced}
+        res = {"sent": False, "reason": "no_flagged_tasks", "slot": slot_key, "seeded": seeded_or_advanced}
+        if issues_closed:
+            res["issues_closed"] = issues_closed
+        if issue_errors:
+            res["issue_errors"] = issue_errors
+        return res
 
     payload = build_ntfy_payload(
         topic=ntfy_topic,
@@ -225,7 +250,7 @@ def run_once(
     )
     publish_ntfy(ntfy_server, payload)
 
-    if due is not None or seeded_or_advanced:
+    if due is not None or seeded_or_advanced or issues_updated:
         fresh_remote = client.fetch_state()
         local_patch = dict(state)
         local_patch["settings"] = dict(state.get("settings") or {})
@@ -236,7 +261,12 @@ def run_once(
         merged = merge_states(local_patch, fresh_remote, now_utc=now_dt)
         client.push_state(merged)
 
-    return {"sent": True, "slot": slot_key, "count": len(tasks), "seeded": seeded_or_advanced}
+    res = {"sent": True, "slot": slot_key, "count": len(tasks), "seeded": seeded_or_advanced}
+    if issues_closed:
+        res["issues_closed"] = issues_closed
+    if issue_errors:
+        res["issue_errors"] = issue_errors
+    return res
 
 
 def main() -> int:
@@ -246,6 +276,8 @@ def main() -> int:
     ntfy_server = os.environ.get("NTFY_SERVER", "https://ntfy.sh").strip() or "https://ntfy.sh"
     pwa_url = os.environ.get("PWA_URL", "").strip()
     force_send = os.environ.get("FORCE_SEND", "").strip().lower() in ("1", "true", "yes")
+    github_token = os.environ.get("GITHUB_TOKEN", "").strip() or gist_token
+    github_repo = os.environ.get("GITHUB_REPOSITORY", "").strip() or DEFAULT_REPO
 
     if not gist_token or not gist_id or not ntfy_topic:
         print("Pominięto: brak wymaganych sekretów (GIST_TOKEN, GIST_ID, NTFY_TOPIC).")
@@ -258,6 +290,8 @@ def main() -> int:
         ntfy_server=ntfy_server,
         pwa_url=pwa_url,
         force_send=force_send,
+        github_token=github_token,
+        github_repo=github_repo,
     )
     print(json.dumps(result, ensure_ascii=False))
     return 0

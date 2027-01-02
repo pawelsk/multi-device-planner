@@ -14,6 +14,7 @@ SCHEMA_VERSION = 3
 DEFAULT_TIMEZONE = "Europe/Warsaw"
 DEFAULT_REMIND_HOURS = ["09:05", "21:05"]
 VALID_LISTS = ("EPAM", "PRIV")
+WISH_FLAGS = ("P", "M", "S", "G")
 TOMBSTONE_RETENTION_DAYS = 30
 SENT_SLOT_RETENTION_DAYS = 14
 SEED_TIMESTAMP = "2027-01-01T00:00:00Z"
@@ -256,7 +257,16 @@ def normalize_task(raw: Any) -> dict[str, Any] | None:
     rec = normalize_recurrence(raw.get("recurrence"))
     if rec is not None:
         task["recurrence"] = rec
+    if raw.get("superseded"):
+        task["superseded"] = True
     return task
+
+
+def _normalize_issue_state(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    low = value.strip().lower()
+    return low if low in ("open", "closed") else None
 
 
 def normalize_dev_note(raw: Any) -> dict[str, Any] | None:
@@ -275,6 +285,7 @@ def normalize_dev_note(raw: Any) -> dict[str, Any] | None:
             "deleted_at": None,
             "issue_number": None,
             "issue_url": None,
+            "issue_state": None,
         }
     if not isinstance(raw, dict):
         return None
@@ -294,6 +305,7 @@ def normalize_dev_note(raw: Any) -> dict[str, Any] | None:
         except (TypeError, ValueError):
             issue_number = None
     issue_url = str(raw["issue_url"]).strip() if raw.get("issue_url") else None
+    issue_state = _normalize_issue_state(raw.get("issue_state"))
 
     return {
         "id": str(raw.get("id") or uuid.uuid4()),
@@ -304,11 +316,57 @@ def normalize_dev_note(raw: Any) -> dict[str, Any] | None:
         "deleted_at": deleted_at,
         "issue_number": issue_number,
         "issue_url": issue_url,
+        "issue_state": issue_state,
     }
 
 
+_WISH_FLAG_TOKEN_RE = re.compile(r"(?:(?<=^)|(?<=\s))#([pmsgPMSG](?:,?[pmsgPMSG])*)(?=$|\s)")
+
+
+def normalize_wish_flags(raw: Any) -> list[str]:
+    """Normalize wish person flags to canonical subset of ('P', 'M', 'S', 'G')."""
+    if not raw:
+        return []
+    found: set[str] = set()
+    if isinstance(raw, str):
+        for ch in raw.upper():
+            if ch in WISH_FLAGS:
+                found.add(ch)
+    elif isinstance(raw, (list, tuple, set)):
+        for item in raw:
+            if isinstance(item, str):
+                for ch in item.upper():
+                    if ch in WISH_FLAGS:
+                        found.add(ch)
+    return [f for f in WISH_FLAGS if f in found]
+
+
+def extract_wish_flags_from_text(text: str) -> tuple[str, list[str]]:
+    """Extract optional #P/#M/#PM/#P,S flags from wish text."""
+    found: list[str] = []
+
+    def _repl(match: re.Match[str]) -> str:
+        found.extend(match.group(1).upper().replace(",", ""))
+        return " "
+
+    cleaned = _WISH_FLAG_TOKEN_RE.sub(_repl, text or "")
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned, normalize_wish_flags(found)
+
+
+def matches_wish_filter(item: dict[str, Any], selected_flags: list[str] | set[str] | tuple[str, ...], mode: str = "or") -> bool:
+    """Return True if a wish item matches selected P/M/S/G filter flags (mode: 'or' | 'and')."""
+    filt = normalize_wish_flags(list(selected_flags) if selected_flags else [])
+    if not filt:
+        return True
+    item_flags = set(normalize_wish_flags(item.get("flags")))
+    if mode == "and":
+        return all(f in item_flags for f in filt)
+    return any(f in item_flags for f in filt)
+
+
 def normalize_wish_item(raw: Any) -> dict[str, Any] | None:
-    """Normalize a single WISH item (loose wishlist: add/edit/delete)."""
+    """Normalize a single WISH item (loose wishlist with optional P/M/S/G person flags)."""
     now = utc_now_iso()
     if isinstance(raw, str):
         text = raw.strip()
@@ -317,6 +375,7 @@ def normalize_wish_item(raw: Any) -> dict[str, Any] | None:
         return {
             "id": str(uuid.uuid4()),
             "text": text,
+            "flags": [],
             "created_at": now,
             "updated_at": now,
             "deleted_at": None,
@@ -332,6 +391,7 @@ def normalize_wish_item(raw: Any) -> dict[str, Any] | None:
     return {
         "id": str(raw.get("id") or uuid.uuid4()),
         "text": text,
+        "flags": normalize_wish_flags(raw.get("flags")),
         "created_at": created_at,
         "updated_at": updated_at,
         "deleted_at": deleted_at,
@@ -495,6 +555,12 @@ def merge_states(local_raw: Any, remote_raw: Any, now_utc: datetime | None = Non
             winner["issue_number"] = loser["issue_number"]
         if not winner.get("issue_url") and loser.get("issue_url"):
             winner["issue_url"] = loser["issue_url"]
+        if (
+            winner.get("issue_state") is None
+            and loser.get("issue_state") is not None
+            and bool(winner.get("done_at")) == bool(loser.get("done_at"))
+        ):
+            winner["issue_state"] = loser["issue_state"]
         note_map[item["id"]] = winner
 
     merged_notes = _prune_old_tombstones(list(note_map.values()), now_dt)
@@ -579,15 +645,17 @@ def make_dev_note(text: str) -> dict[str, Any]:
         "deleted_at": None,
         "issue_number": None,
         "issue_url": None,
+        "issue_state": None,
     }
 
 
-def make_wish_item(text: str) -> dict[str, Any]:
+def make_wish_item(text: str, flags: list[str] | tuple[str, ...] | None = None) -> dict[str, Any]:
     """Create a fresh normalized WISH item dict."""
     now = utc_now_iso()
     return {
         "id": str(uuid.uuid4()),
         "text": text.strip(),
+        "flags": normalize_wish_flags(flags or []),
         "created_at": now,
         "updated_at": now,
         "deleted_at": None,
@@ -639,7 +707,8 @@ def ensure_recurring_series(
     Returns True if state['tasks'] was modified.
     """
     tasks = state.setdefault("tasks", [])
-    existing_ids = {str(t.get("id")) for t in tasks if t.get("id")}
+    by_id: dict[str, dict[str, Any]] = {str(t.get("id")): t for t in tasks if t.get("id")}
+    tz_name = str((state.get("settings") or {}).get("timezone") or DEFAULT_TIMEZONE)
     changed = False
 
     def _build_instance(spec: dict[str, Any], deadline_str: str, is_initial: bool) -> dict[str, Any]:
@@ -667,18 +736,59 @@ def ensure_recurring_series(
             "recurrence": rec,
         }
 
+    def _spawn_or_revive(spec: dict[str, Any], deadline_str: str, is_initial: bool) -> bool:
+        new_id = f"recurring-{spec['series_key']}-{deadline_str}"
+        existing = by_id.get(new_id)
+        if existing is None:
+            inst = _build_instance(spec, deadline_str, is_initial=is_initial)
+            tasks.append(inst)
+            by_id[new_id] = inst
+            return True
+        # Revive an instance that was only tombstoned when undoing completion (Issue #18).
+        if existing.get("deleted_at") and existing.get("superseded"):
+            now = utc_now_iso()
+            existing["list"] = spec.get("list", "PRIV")
+            existing["text"] = spec["text"]
+            existing["deadline"] = deadline_str
+            existing["remind"] = bool(spec.get("remind", True))
+            rec_copy: dict[str, Any] = {
+                "series_key": spec["series_key"],
+                "kind": spec["kind"],
+                "end_date": spec.get("end_date"),
+            }
+            if spec["kind"] == "monthly_day":
+                rec_copy["day"] = int(spec["day"])
+            elif spec["kind"] in ("every_n_days", "every_n_weeks"):
+                rec_copy["interval"] = int(spec["interval"])
+            existing["recurrence"] = rec_copy
+            existing["done_at"] = None
+            existing["deleted_at"] = None
+            existing.pop("superseded", None)
+            existing["updated_at"] = now
+            return True
+        return False
+
+    def _spec_from_latest(key: str, latest: dict[str, Any], fallback: dict[str, Any] | None = None) -> dict[str, Any]:
+        rec = latest["recurrence"]
+        return {
+            "series_key": key,
+            "list": latest.get("list", (fallback or {}).get("list", "PRIV")),
+            "text": latest.get("text") or (fallback or {}).get("text", ""),
+            "kind": rec["kind"],
+            "end_date": rec.get("end_date"),
+            "day": rec.get("day", (fallback or {}).get("day", 1)),
+            "interval": rec.get("interval", (fallback or {}).get("interval", 1)),
+            "remind": latest.get("remind", (fallback or {}).get("remind", True)),
+        }
+
     # Check both built-in default series and any custom recurring series present in tasks.
     known_keys: set[str] = set()
     for spec in series_defs:
         key = spec["series_key"]
         known_keys.add(key)
-        series_tasks = [t for t in tasks if get_series_key(t) == key]
+        series_tasks = [t for t in tasks if get_series_key(t) == key and not (t.get("deleted_at") and t.get("superseded"))]
         if not series_tasks:
-            start_dl = spec["start_date"]
-            new_id = f"recurring-{key}-{start_dl}"
-            if new_id not in existing_ids:
-                tasks.append(_build_instance(spec, start_dl, is_initial=True))
-                existing_ids.add(new_id)
+            if _spawn_or_revive(spec, spec["start_date"], is_initial=True):
                 changed = True
             continue
         if any(not t.get("deleted_at") and not t.get("done_at") for t in series_tasks):
@@ -689,40 +799,60 @@ def ensure_recurring_series(
         if latest.get("done_at") and latest.get("deadline"):
             nxt = next_recurrence_date(latest["deadline"], latest["recurrence"])
             if nxt is not None:
-                new_id = f"recurring-{key}-{nxt}"
-                if new_id not in existing_ids:
-                    tasks.append(_build_instance(spec, nxt, is_initial=False))
-                    existing_ids.add(new_id)
+                merged_spec = _spec_from_latest(key, latest, fallback=spec)
+                if _spawn_or_revive(merged_spec, nxt, is_initial=False):
                     changed = True
 
     # Also advance any user-defined recurring series not listed in DEFAULT_RECURRING_SERIES.
     custom_keys = {k for t in tasks if (k := get_series_key(t)) and k not in known_keys}
     for key in sorted(custom_keys):
-        series_tasks = [t for t in tasks if get_series_key(t) == key]
+        series_tasks = [t for t in tasks if get_series_key(t) == key and not (t.get("deleted_at") and t.get("superseded"))]
+        if not series_tasks:
+            continue
         if any(not t.get("deleted_at") and not t.get("done_at") for t in series_tasks):
             continue
         latest = max(series_tasks, key=lambda t: (t.get("deadline") or "", t.get("created_at") or ""))
         if latest.get("deleted_at") or not latest.get("done_at"):
             continue
         rec = latest["recurrence"]
-        base_dl = latest.get("deadline") or iso_to_local_date(latest.get("done_at"))
-        base_str = base_dl if isinstance(base_dl, str) else (base_dl.isoformat() if base_dl else today_in_tz().isoformat())
+        base_dl = latest.get("deadline") or iso_to_local_date(latest.get("done_at"), tz_name)
+        base_str = base_dl if isinstance(base_dl, str) else (base_dl.isoformat() if base_dl else today_in_tz(tz_name).isoformat())
         nxt = next_recurrence_date(base_str, rec)
         if nxt is not None:
-            new_id = f"recurring-{key}-{nxt}"
-            if new_id not in existing_ids:
-                spec = {
-                    "series_key": key,
-                    "list": latest.get("list", "PRIV"),
-                    "text": latest["text"],
-                    "kind": rec["kind"],
-                    "end_date": rec.get("end_date"),
-                    "day": rec.get("day", 1),
-                    "interval": rec.get("interval", 1),
-                    "remind": latest.get("remind", True),
-                }
-                tasks.append(_build_instance(spec, nxt, is_initial=False))
-                existing_ids.add(new_id)
+            merged_spec = _spec_from_latest(key, latest)
+            if _spawn_or_revive(merged_spec, nxt, is_initial=False):
                 changed = True
 
     return changed
+
+
+def handle_recurring_toggle_done(state: dict[str, Any], task: dict[str, Any], now_iso: str | None = None) -> None:
+    """Toggle task done state safely for recurring tasks (Issue #18).
+
+    When completing a task, spawns/revives the next occurrence immediately.
+    When undoing completion, marks untouched auto-spawned future occurrences as superseded
+    tombstones so editing the deadline and completing again computes the new next date cleanly.
+    """
+    now = now_iso or utc_now_iso()
+    was_done = bool(task.get("done_at"))
+    task["done_at"] = None if was_done else now
+    task["updated_at"] = now
+    skey = get_series_key(task)
+    if not skey:
+        return
+    if not was_done:
+        ensure_recurring_series(state)
+        return
+    prefix = f"recurring-{skey}-"
+    task_dl = task.get("deadline") or ""
+    for other in state.get("tasks") or []:
+        if other is task or get_series_key(other) != skey:
+            continue
+        if other.get("deleted_at") or other.get("done_at"):
+            continue
+        other_id = str(other.get("id") or "")
+        other_dl = other.get("deadline") or ""
+        if other_id.startswith(prefix) and (not task_dl or other_dl > task_dl):
+            other["deleted_at"] = now
+            other["updated_at"] = now
+            other["superseded"] = True
